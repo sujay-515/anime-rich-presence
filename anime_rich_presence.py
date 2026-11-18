@@ -55,6 +55,7 @@ load_env_file()
 class EnhancedAnimeRichPresence:
     HEARTBEAT_INTERVAL = 3.0
     DISCORD_UPDATE_MIN_INTERVAL = 15.0
+    THUMBNAIL_ERROR_TTL = 60.0
 
     def __init__(self, verbose=False):
         self.client_id = os.environ.get("DISCORD_CLIENT_ID", "1421704557830078464")
@@ -104,6 +105,7 @@ class EnhancedAnimeRichPresence:
         self.current_start_time = None
 
         self.thumbnail_cache = {}
+        self._thumbnail_error_until = {}
         self.last_logged_state = None
 
         self.flask_app = Flask(__name__)
@@ -433,6 +435,9 @@ class EnhancedAnimeRichPresence:
         if anime_title in self.thumbnail_cache:
             return self.thumbnail_cache[anime_title]
 
+        if time.time() < self._thumbnail_error_until.get(anime_title, 0):
+            return None
+
         search_title = self.clean_title_for_search(anime_title)
         if not search_title:
             return None
@@ -453,17 +458,42 @@ class EnhancedAnimeRichPresence:
                 timeout=5
             )
             if response.status_code == 200:
-                media = response.json().get('data', {}).get('Media')
-                if media:
-                    cover_url = media.get('coverImage', {}).get('large')
-                    if cover_url:
-                        logger.info(f"📸 Found thumbnail for: {anime_title}")
-                        self.thumbnail_cache[anime_title] = cover_url
-                        return cover_url
+                payload = response.json()
+                if payload.get('errors'):
+                    logger.warning(f"AniList returned GraphQL errors for {anime_title}: {payload['errors']}")
+                    self._thumbnail_error_until[anime_title] = time.time() + self.THUMBNAIL_ERROR_TTL
+                    return None
+
+                media = (payload.get('data') or {}).get('Media')
+                cover_url = (media.get('coverImage') or {}).get('large') if media else None
+                if cover_url:
+                    logger.info(f"📸 Found thumbnail for: {anime_title}")
+                    self.thumbnail_cache[anime_title] = cover_url
+                    self._thumbnail_error_until.pop(anime_title, None)
+                    return cover_url
+
+                self.thumbnail_cache[anime_title] = None
+                self._thumbnail_error_until.pop(anime_title, None)
+                return None
+
+            if response.status_code == 404:
+                payload = response.json()
+                errors = payload.get('errors') or []
+                is_anilist_not_found = (
+                    (payload.get('data') or {}).get('Media') is None and
+                    any(isinstance(err, dict) and err.get('status') == 404 for err in errors)
+                )
+                if is_anilist_not_found:
+                    self.thumbnail_cache[anime_title] = None
+                    self._thumbnail_error_until.pop(anime_title, None)
+                    return None
+
+            logger.warning(f"AniList lookup HTTP {response.status_code} for {anime_title}")
         except Exception as e:
             logger.warning(f"AniList lookup failed for {anime_title}: {e}")
 
-        self.thumbnail_cache[anime_title] = None
+        # Transient failure: cool down briefly before retrying instead of poisoning the cache
+        self._thumbnail_error_until[anime_title] = time.time() + self.THUMBNAIL_ERROR_TTL
         return None
 
     def _send_discord_update(self, activity_data):
