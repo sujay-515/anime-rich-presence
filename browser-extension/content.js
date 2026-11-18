@@ -6,6 +6,11 @@
     window.__ARP_LOADED__ = true;
 
     const isTopFrame = (window.self === window.top);
+    const MIN_VIDEO_WIDTH = 200;
+    const MIN_VIDEO_HEIGHT = 120;
+    const MIN_VIDEO_DURATION_SEC = 120;
+    const VIDEO_EVENTS = ['loadedmetadata', 'play', 'playing', 'pause', 'seeked', 'ratechange', 'ended'];
+    const attachedVideos = new WeakSet();
 
     function cleanAnimeTitle(title) {
         if (!title) return '';
@@ -51,21 +56,14 @@
         return meta && meta.content ? meta.content.trim() : null;
     }
 
-    function findVideoElement(root = document) {
+    function collectVideoElements(root = document, out = []) {
         try {
-            const videos = root.querySelectorAll('video');
-            for (const video of videos) {
-                if (video.currentSrc || video.src || video.duration > 0 || video.readyState > 0) {
-                    return video;
-                }
-            }
-            if (videos.length > 0) return videos[0];
+            out.push(...root.querySelectorAll('video'));
 
             const all = root.querySelectorAll('*');
             for (const el of all) {
                 if (el.shadowRoot) {
-                    const v = findVideoElement(el.shadowRoot);
-                    if (v) return v;
+                    collectVideoElements(el.shadowRoot, out);
                 }
             }
 
@@ -73,14 +71,79 @@
             for (const iframe of iframes) {
                 try {
                     if (iframe.contentDocument) {
-                        const v = findVideoElement(iframe.contentDocument);
-                        if (v) return v;
+                        collectVideoElements(iframe.contentDocument, out);
                     }
                 } catch (e) {}
             }
         } catch (e) {}
 
-        return null;
+        return out;
+    }
+
+    function hasValidDimensions(video) {
+        try {
+            const rect = video.getBoundingClientRect();
+            if (rect.width < MIN_VIDEO_WIDTH || rect.height < MIN_VIDEO_HEIGHT) {
+                return false;
+            }
+            if (video.videoWidth > 0 && (video.videoWidth < MIN_VIDEO_WIDTH || video.videoHeight < MIN_VIDEO_HEIGHT)) {
+                return false;
+            }
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function isShortAdOrPreview(video) {
+        return Number.isFinite(video.duration) && video.duration > 0 && video.duration < MIN_VIDEO_DURATION_SEC;
+    }
+
+    function isReportableVideo(video) {
+        return Boolean(
+            video &&
+            Number.isFinite(video.duration) &&
+            video.duration >= MIN_VIDEO_DURATION_SEC &&
+            hasValidDimensions(video)
+        );
+    }
+
+    function findVideoElement(root = document) {
+        const candidates = collectVideoElements(root).filter((video) => {
+            const hasMedia = Boolean(
+                video.currentSrc ||
+                video.src ||
+                video.readyState > 0 ||
+                (Number.isFinite(video.duration) && video.duration > 0)
+            );
+            return hasMedia && hasValidDimensions(video) && !isShortAdOrPreview(video);
+        });
+
+        if (candidates.length === 0) return null;
+        if (candidates.length === 1) return candidates[0];
+
+        candidates.sort((a, b) => {
+            const aPlaying = (!a.paused && !a.ended) ? 1 : 0;
+            const bPlaying = (!b.paused && !b.ended) ? 1 : 0;
+            if (aPlaying !== bPlaying) return bPlaying - aPlaying;
+
+            const aDur = Number.isFinite(a.duration) ? a.duration : 0;
+            const bDur = Number.isFinite(b.duration) ? b.duration : 0;
+            if (aDur !== bDur) return bDur - aDur;
+
+            const aRect = a.getBoundingClientRect();
+            const bRect = b.getBoundingClientRect();
+            return (bRect.width * bRect.height) - (aRect.width * aRect.height);
+        });
+
+        return candidates[0];
+    }
+
+    function attachVideoListeners(video, onChange) {
+        if (!video || attachedVideos.has(video)) return false;
+        VIDEO_EVENTS.forEach(ev => video.addEventListener(ev, onChange));
+        attachedVideos.add(video);
+        return true;
     }
 
     function safeSendMessage(payload) {
@@ -340,7 +403,6 @@
         let lastUrl = window.location.href;
         let lastMetadata = null;
         let lastPlayback = null;
-        let attachedVideo = null;
 
         function checkTopPage(forceSync = false) {
             if (!chrome.runtime || !chrome.runtime.id) return;
@@ -368,16 +430,11 @@
                 lastMetadata.episode !== metadata.episode;
 
             const video = findVideoElement();
-
             if (video) {
-                if (attachedVideo !== video) {
-                    const handler = () => checkTopPage(true);
-                    ['play', 'playing', 'pause', 'seeked', 'ratechange', 'ended'].forEach(ev => {
-                        video.addEventListener(ev, handler);
-                    });
-                    attachedVideo = video;
-                }
+                attachVideoListeners(video, () => checkTopPage(true));
+            }
 
+            if (video && isReportableVideo(video)) {
                 const playback = {
                     progress: Math.floor(video.currentTime || 0),
                     duration: Math.floor(video.duration || 0),
@@ -425,24 +482,19 @@
         // SUBFRAME / IFRAME: Video Player Detector
         // ==========================================
         let lastPlayback = null;
-        let attachedVideo = null;
 
         function checkIframePlayback(forceSync = false) {
             if (!chrome.runtime || !chrome.runtime.id) return;
+            if (window.innerWidth < MIN_VIDEO_WIDTH || window.innerHeight < MIN_VIDEO_HEIGHT) return;
 
             const video = findVideoElement();
             if (!video) return;
 
-            if (!video.currentSrc && !video.src && !video.duration) return;
-
-            if (attachedVideo !== video) {
+            if (attachVideoListeners(video, () => checkIframePlayback(true))) {
                 console.log('Iframe Frame: Hooked player video element');
-                const handler = () => checkIframePlayback(true);
-                ['play', 'playing', 'pause', 'seeked', 'ratechange', 'ended'].forEach(ev => {
-                    video.addEventListener(ev, handler);
-                });
-                attachedVideo = video;
             }
+
+            if (!isReportableVideo(video)) return;
 
             const playback = {
                 progress: Math.floor(video.currentTime || 0),
