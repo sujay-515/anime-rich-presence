@@ -353,7 +353,12 @@ class EnhancedAnimeRichPresence:
                 self.rpc_loop.run_until_complete(asyncio.sleep(0.01))
             reader = getattr(self.rpc, 'sock_reader', None)
             writer = getattr(self.rpc, 'sock_writer', None)
-            if reader is None or writer is None or reader.at_eof() or writer.is_closing():
+            if reader is None or writer is None:
+                # Internal socket attributes missing or renamed; assume alive and let rpc.update() detect drops
+                return True
+            if (callable(getattr(reader, 'at_eof', None)) and reader.at_eof()) or (
+                callable(getattr(writer, 'is_closing', None)) and writer.is_closing()
+            ):
                 raise ConnectionResetError("Discord IPC pipe closed")
             return True
         except Exception as e:

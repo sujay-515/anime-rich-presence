@@ -1,4 +1,4 @@
-pypresence>=4.2.1
+pypresence==4.6.2
 Flask>=2.3.0
 flask-cors>=4.0.0
 requests>=2.31.0
