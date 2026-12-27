@@ -91,12 +91,21 @@ get_browser_dir() {
 }
 
 declare -a TARGET_DIRS=()
+add_target_dir() {
+    local candidate="$1"
+    [ -z "$candidate" ] && return
+    local existing
+    for existing in "${TARGET_DIRS[@]:-}"; do
+        [ "$existing" = "$candidate" ] && return
+    done
+    TARGET_DIRS+=("$candidate")
+}
+
 if [ -n "$TARGET_DIR" ]; then
-    TARGET_DIRS+=("$TARGET_DIR")
+    add_target_dir "$TARGET_DIR"
 elif [ "$BROWSER" = "all" ]; then
     for b in brave chrome arc edge chromium vivaldi; do
-        d="$(get_browser_dir "$b")"
-        [ -n "$d" ] && TARGET_DIRS+=("$d")
+        add_target_dir "$(get_browser_dir "$b")"
     done
 elif [ "$BROWSER" = "auto" ]; then
     for b in brave chrome arc edge chromium vivaldi; do
@@ -104,14 +113,18 @@ elif [ "$BROWSER" = "auto" ]; then
         if [ -n "$d" ]; then
             parent_dir="$(dirname "$d")"
             if [ -d "$parent_dir" ] || [ -d "$d" ]; then
-                TARGET_DIRS+=("$d")
+                add_target_dir "$d"
+                # On macOS, Brave Core overrides DIR_USER_NATIVE_MESSAGING to Google/Chrome/NativeMessagingHosts
+                if [ "$b" = "brave" ]; then
+                    add_target_dir "$(get_browser_dir chrome)"
+                fi
             fi
         fi
     done
     if [ ${#TARGET_DIRS[@]} -eq 0 ]; then
         # Default to Brave + Chrome if auto-detection cannot inspect Application Support
-        TARGET_DIRS+=("$(get_browser_dir brave)")
-        TARGET_DIRS+=("$(get_browser_dir chrome)")
+        add_target_dir "$(get_browser_dir brave)"
+        add_target_dir "$(get_browser_dir chrome)"
     fi
 else
     d="$(get_browser_dir "$BROWSER")"
@@ -119,7 +132,11 @@ else
         echo "Unsupported browser: $BROWSER" >&2
         exit 1
     fi
-    TARGET_DIRS+=("$d")
+    add_target_dir "$d"
+    # On macOS, Brave Core reads native messaging manifests from Google/Chrome/NativeMessagingHosts
+    if [ "$BROWSER" = "brave" ]; then
+        add_target_dir "$(get_browser_dir chrome)"
+    fi
 fi
 
 if [ "$UNINSTALL" = true ]; then
