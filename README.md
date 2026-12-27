@@ -65,24 +65,84 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Choose whichever launch mode you prefer:
+### Choose Your Launch Mode
 
-#### Option A: Native Messaging *(Recommended — Zero Terminal, Auto-Starts on Anime Tabs)*
-Register the native host once so Brave / Chrome / Arc / Edge launches the Python helper automatically **only** when you open a supported anime tab (or the extension popup), and shuts it down 5 seconds after the last anime tab closes:
+Pick whichever setup fits you — all four modes share the same codebase and browser extension:
+
+| Mode | Best For | Background Process | Command |
+| :--- | :--- | :--- | :--- |
+| **1. Native Messaging** | Brave / Chrome / Arc / Edge — zero terminal | Only while an anime tab or popup is open | `./install_native_host.sh` |
+| **2. Menu Bar / Tray App** | Clickable icon to start, stop, clear & view logs | While tray app is running | `./run_tray.sh` / `run_tray.bat` |
+| **3. Autostart Service** | Set-and-forget background HTTP bridge | At login (or only while Discord is open) | `./install_autostart.sh` / `install_autostart.bat` |
+| **4. Manual HTTP Fallback** | Terminal debugging & `curl` testing | Only while terminal is open | `./run.sh` / `run.bat` |
+
+> **Note:** Pick **one** automatic mode at a time. Don't run Native Messaging and HTTP autostart simultaneously, or two bridges can compete for Discord Rich Presence.
+
+#### Option 1: Native Messaging *(Recommended — Starts Only on Anime Tabs)*
+Register the native host once so Brave / Chrome / Arc / Edge launches the Python helper automatically **only** when you open a supported anime tab (or the extension popup), and shuts it down 5 seconds after going idle:
 
 ```bash
 # Auto-detect installed Chromium browsers (or pass --browser brave / chrome / all)
 ./install_native_host.sh
 ```
 
+- On macOS, `--browser brave` installs into both Brave's and Chrome's `NativeMessagingHosts` folders (Brave Core reads Chrome's path on macOS).
 - Logs are written to `~/Library/Logs/anime-rich-presence.log` (macOS) or `~/.local/state/anime-rich-presence.log` (Linux).
 - To uninstall later: `./install_native_host.sh --uninstall`.
 
-#### Option B: Local HTTP Server *(Fallback / Debugging)*
-If you prefer not to register a native host (or want to debug with `curl`), the extension automatically falls back to the local HTTP bridge:
+#### Option 2: Menu Bar / System Tray App
+Install the optional tray dependencies (`pystray` + `Pillow`), then launch the tray app for one-click **Start / Stop**, **Clear Discord Activity**, and **Open Log File**:
 
 ```bash
+pip install -r requirements-tray.txt
+
+# macOS / Linux
+./run_tray.sh
+
+# Windows (windowless)
+run_tray.bat
+```
+
+- Logs are written to `~/Library/Logs/anime-rich-presence-tray.log` (macOS), `~/.local/state/anime-rich-presence-tray.log` (Linux), or `%LOCALAPPDATA%\AnimeRichPresence\tray.log` (Windows).
+
+#### Option 3: Autostart Background Service
+Run the HTTP bridge silently in the background with no terminal window:
+
+**macOS (`launchd`):**
+```bash
+# Start automatically on login (keeps running silently at ~0% CPU when idle)
+./install_autostart.sh
+
+# Or only run Python while Discord is open (checks every 15s)
+./install_autostart.sh --discord-only
+
+# Uninstall later
+./install_autostart.sh --uninstall
+```
+
+- Logs are written to `~/Library/Logs/anime-rich-presence-http.log`.
+
+**Windows (Startup folder):**
+```bat
+REM Launch HTTP bridge silently at Windows login
+install_autostart.bat
+
+REM Or launch the system tray app silently at Windows login
+install_autostart.bat --tray
+
+REM Uninstall later
+install_autostart.bat --uninstall
+```
+
+#### Option 4: Manual HTTP Fallback
+If you prefer not to install a native host or autostart agent (or want to debug with `curl`), the extension automatically falls back to the local HTTP bridge:
+
+```bash
+# macOS / Linux
 ./run.sh
+
+# Windows
+run.bat
 ```
 
 *(You can also run `./start_with_retry.sh` to auto-restart if the process stops, or pass `--verbose` to log every tick.)*
