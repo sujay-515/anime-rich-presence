@@ -6,10 +6,13 @@ PLIST_FILENAME="${LABEL}.plist"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WATCHER_SCRIPT="$SCRIPT_DIR/discord_watcher.sh"
 SERVER_SCRIPT="$SCRIPT_DIR/anime_rich_presence.py"
+TRAY_SCRIPT="$SCRIPT_DIR/tray_app.py"
 LOG_FILE="$HOME/Library/Logs/anime-rich-presence-http.log"
+TRAY_LOG_FILE="$HOME/Library/Logs/anime-rich-presence-tray.log"
 PID_FILE="$HOME/Library/Caches/anime-rich-presence.pid"
 
 DISCORD_ONLY=false
+TRAY_MODE=false
 TARGET_DIR=""
 UNINSTALL=false
 
@@ -17,10 +20,11 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Install a macOS LaunchAgent to run the HTTP bridge automatically without a terminal.
+Install a macOS LaunchAgent to run Anime Rich Presence automatically without a terminal.
 
 Options:
-  --discord-only       Start when Discord opens and stop when Discord quits (checks every 15s)
+  --discord-only       Start HTTP bridge when Discord opens and stop when it quits (checks every 15s)
+  --tray               Launch the menu bar / tray app at login
   --target-dir <dir>   Write/remove the .plist in a custom directory without calling launchctl
   --uninstall          Unload and remove the LaunchAgent
   -h, --help           Show this help message
@@ -31,6 +35,10 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --discord-only)
             DISCORD_ONLY=true
+            shift
+            ;;
+        --tray)
+            TRAY_MODE=true
             shift
             ;;
         --target-dir)
@@ -52,6 +60,11 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$DISCORD_ONLY" = true ] && [ "$TRAY_MODE" = true ]; then
+    echo "Error: --discord-only and --tray cannot be used together." >&2
+    exit 1
+fi
 
 if [ -x "$SCRIPT_DIR/venv/bin/python" ]; then
     PYTHON="$SCRIPT_DIR/venv/bin/python"
@@ -106,17 +119,26 @@ if ! "$PYTHON" -c "import flask, flask_cors, pypresence, requests" >/dev/null 2>
     exit 1
 fi
 
-chmod +x "$WATCHER_SCRIPT"
-mkdir -p "$LAUNCH_DIR" "$(dirname "$LOG_FILE")"
-
 MODE="login"
+ACTIVE_LOG="$LOG_FILE"
 if [ "$DISCORD_ONLY" = true ]; then
     MODE="discord-only"
+    chmod +x "$WATCHER_SCRIPT"
+elif [ "$TRAY_MODE" = true ]; then
+    MODE="tray"
+    ACTIVE_LOG="$TRAY_LOG_FILE"
+    if ! "$PYTHON" -c "import pystray, PIL" >/dev/null 2>&1; then
+        echo "Error: $PYTHON is missing tray packages (pystray, Pillow)." >&2
+        echo "Run: $PYTHON -m pip install -r requirements-tray.txt" >&2
+        exit 1
+    fi
 fi
+
+mkdir -p "$LAUNCH_DIR" "$(dirname "$ACTIVE_LOG")"
 
 "$PYTHON" -c '
 import os, plistlib, subprocess, sys
-label, mode, python_bin, server_script, watcher_script, work_dir, log_file, plist_path = sys.argv[1:9]
+label, mode, python_bin, server_script, watcher_script, tray_script, work_dir, log_file, plist_path = sys.argv[1:10]
 
 env = {
     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin",
@@ -141,13 +163,16 @@ data = {
 if mode == "discord-only":
     data["ProgramArguments"] = [watcher_script]
     data["StartInterval"] = 15
+elif mode == "tray":
+    data["ProgramArguments"] = [python_bin, tray_script]
+    data["LimitLoadToSessionType"] = "Aqua"
 else:
     data["ProgramArguments"] = [python_bin, server_script, "--http"]
     data["KeepAlive"] = True
 
 with open(plist_path, "wb") as f:
     plistlib.dump(data, f)
-' "$LABEL" "$MODE" "$PYTHON" "$SERVER_SCRIPT" "$WATCHER_SCRIPT" "$SCRIPT_DIR" "$LOG_FILE" "$PLIST_PATH"
+' "$LABEL" "$MODE" "$PYTHON" "$SERVER_SCRIPT" "$WATCHER_SCRIPT" "$TRAY_SCRIPT" "$SCRIPT_DIR" "$ACTIVE_LOG" "$PLIST_PATH"
 
 if [ "$USE_LAUNCHCTL" = true ]; then
     launchctl bootout "gui/$(id -u)" "$PLIST_PATH" >/dev/null 2>&1 || true
@@ -157,7 +182,7 @@ fi
 echo "LaunchAgent installed: $PLIST_PATH"
 echo "  Mode:     $MODE"
 echo "  Python:   $PYTHON"
-echo "  Log file: $LOG_FILE"
+echo "  Log file: $ACTIVE_LOG"
 if [ "$USE_LAUNCHCTL" = false ]; then
     echo "  (launchctl skipped because --target-dir was used)"
 fi

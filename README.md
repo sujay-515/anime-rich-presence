@@ -67,7 +67,7 @@ pip install -r requirements.txt
 
 ### Choose Your Launch Mode
 
-Pick whichever setup fits you — all four modes share the same codebase and browser extension:
+Run `./setup.sh` on macOS/Linux for a quick interactive picker, or run one of the scripts below directly:
 
 | Mode | Best For | Background Process | Command |
 | :--- | :--- | :--- | :--- |
@@ -115,6 +115,9 @@ Run the HTTP bridge silently in the background with no terminal window:
 
 # Or only run Python while Discord is open (checks every 15s)
 ./install_autostart.sh --discord-only
+
+# Or launch the menu bar / tray app at login (requires requirements-tray.txt)
+./install_autostart.sh --tray
 
 # Uninstall later
 ./install_autostart.sh --uninstall
