@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from datetime import datetime
+from urllib.parse import urlparse
 from pypresence import Presence
 from pypresence.types import ActivityType, StatusDisplayType
 import requests
@@ -81,6 +82,11 @@ class EnhancedAnimeRichPresence:
     DISCORD_UPDATE_MIN_INTERVAL = 15.0
     THUMBNAIL_ERROR_TTL = 60.0
     MAX_NATIVE_MESSAGE_BYTES = 1_048_576
+    DISCORD_FIELD_URL_MAX_LEN = 256
+    DISCORD_BUTTON_URL_MAX_LEN = 512
+    DISCORD_BUTTON_LABEL_MAX_LEN = 32
+    WATCH_BUTTON_FALLBACK_LABEL = "Watch"
+    ANILIST_BUTTON_LABEL = "View on AniList"
 
     def __init__(self, verbose=False, native_mode=False, native_out=None, on_status_change=None):
         self.client_id = os.environ.get("DISCORD_CLIENT_ID", "1421704557830078464")
@@ -137,8 +143,8 @@ class EnhancedAnimeRichPresence:
         self.last_discord_raw = None
         self.current_start_time = None
 
-        self.thumbnail_cache = {}
-        self._thumbnail_error_until = {}
+        self.anilist_cache = {}
+        self._anilist_error_until = {}
         self.last_logged_state = None
 
         self.flask_app = None
@@ -354,7 +360,8 @@ class EnhancedAnimeRichPresence:
             current.get('privacyMode') != last.get('privacyMode') or
             current.get('showEpisode') != last.get('showEpisode') or
             current.get('showProgress') != last.get('showProgress') or
-            current.get('showSiteBadge') != last.get('showSiteBadge')
+            current.get('showSiteBadge') != last.get('showSiteBadge') or
+            current.get('url') != last.get('url')
         )
 
     def _should_push_to_discord(self, data):
@@ -527,6 +534,33 @@ class EnhancedAnimeRichPresence:
     # ------------------------------------------------------------------
     # Formatting & AniList Lookup
     # ------------------------------------------------------------------
+    def _sanitize_discord_url(self, url, max_length=DISCORD_FIELD_URL_MAX_LEN):
+        """Return a trimmed http(s) URL within Discord's length limit, or None."""
+        if not isinstance(url, str):
+            return None
+        cleaned = url.strip()
+        if not cleaned or len(cleaned) > max_length or any(ch.isspace() for ch in cleaned):
+            return None
+        parsed = urlparse(cleaned)
+        if parsed.scheme in ("http", "https") and bool(parsed.netloc):
+            return cleaned
+        return None
+
+    def _build_watch_button_label(self, site, show_site_badge):
+        """Build a Discord button label for the watch link within the 32-char limit."""
+        if show_site_badge and isinstance(site, str) and site.strip():
+            candidate = f"Watch on {site.strip()}"
+            if len(candidate) <= self.DISCORD_BUTTON_LABEL_MAX_LEN:
+                return candidate
+        return self.WATCH_BUTTON_FALLBACK_LABEL
+
+    def _clean_title_preserving_season(self, title):
+        """Strip bracketed tags while keeping season/part/subtitle tokens intact."""
+        if not title:
+            return ""
+        cleaned = re.sub(r'[\(\[\{].*?[\)\]\}]', '', title)
+        return ' '.join(cleaned.split()).strip()
+
     def clean_title_for_search(self, title):
         """Clean anime title to optimize AniList search query matching."""
         if not title:
@@ -546,22 +580,13 @@ class EnhancedAnimeRichPresence:
         cleaned = ' '.join(cleaned.split())
         return cleaned.strip()
 
-    def get_anime_thumbnail(self, anime_title):
-        """Fetch anime thumbnail from AniList API with caching."""
-        if anime_title in self.thumbnail_cache:
-            return self.thumbnail_cache[anime_title]
-
-        if time.time() < self._thumbnail_error_until.get(anime_title, 0):
-            return None
-
-        search_title = self.clean_title_for_search(anime_title)
-        if not search_title:
-            return None
-
+    def _query_anilist(self, search_title):
+        """Query AniList GraphQL API for cover art and site URL."""
         try:
             query = '''
             query ($search: String) {
                 Media(search: $search, type: ANIME) {
+                    siteUrl
                     coverImage {
                         large
                     }
@@ -576,21 +601,19 @@ class EnhancedAnimeRichPresence:
             if response.status_code == 200:
                 payload = response.json()
                 if payload.get('errors'):
-                    logger.warning(f"AniList returned GraphQL errors for {anime_title}: {payload['errors']}")
-                    self._thumbnail_error_until[anime_title] = time.time() + self.THUMBNAIL_ERROR_TTL
-                    return None
+                    logger.warning(f"AniList returned GraphQL errors for {search_title}: {payload['errors']}")
+                    return ('error', None)
 
                 media = (payload.get('data') or {}).get('Media')
-                cover_url = (media.get('coverImage') or {}).get('large') if media else None
-                if cover_url:
-                    logger.info(f"📸 Found thumbnail for: {anime_title}")
-                    self.thumbnail_cache[anime_title] = cover_url
-                    self._thumbnail_error_until.pop(anime_title, None)
-                    return cover_url
+                if not media:
+                    return ('not_found', None)
 
-                self.thumbnail_cache[anime_title] = None
-                self._thumbnail_error_until.pop(anime_title, None)
-                return None
+                cover_url = (media.get('coverImage') or {}).get('large')
+                site_url = self._sanitize_discord_url(media.get('siteUrl'), max_length=self.DISCORD_BUTTON_URL_MAX_LEN)
+                if cover_url or site_url:
+                    return ('ok', {'cover': cover_url, 'site_url': site_url})
+
+                return ('not_found', None)
 
             if response.status_code == 404:
                 payload = response.json()
@@ -600,17 +623,53 @@ class EnhancedAnimeRichPresence:
                     any(isinstance(err, dict) and err.get('status') == 404 for err in errors)
                 )
                 if is_anilist_not_found:
-                    self.thumbnail_cache[anime_title] = None
-                    self._thumbnail_error_until.pop(anime_title, None)
-                    return None
+                    return ('not_found', None)
 
-            logger.warning(f"AniList lookup HTTP {response.status_code} for {anime_title}")
+            logger.warning(f"AniList lookup HTTP {response.status_code} for {search_title}")
         except Exception as e:
-            logger.warning(f"AniList lookup failed for {anime_title}: {e}")
+            logger.warning(f"AniList lookup failed for {search_title}: {e}")
 
-        # Transient failure: cool down briefly before retrying instead of poisoning the cache
-        self._thumbnail_error_until[anime_title] = time.time() + self.THUMBNAIL_ERROR_TTL
+        return ('error', None)
+
+    def get_anime_anilist_info(self, anime_title):
+        """Fetch anime cover art and AniList URL with caching and season-preserving fallback."""
+        if anime_title in self.anilist_cache:
+            return self.anilist_cache[anime_title]
+
+        if time.time() < self._anilist_error_until.get(anime_title, 0):
+            return None
+
+        candidates = []
+        for candidate in (
+            self._clean_title_preserving_season(anime_title),
+            self.clean_title_for_search(anime_title),
+        ):
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+
+        if not candidates:
+            return None
+
+        for candidate in candidates:
+            status, info = self._query_anilist(candidate)
+            if status == 'ok':
+                logger.info(f"📸 Found AniList info for: {anime_title}")
+                self.anilist_cache[anime_title] = info
+                self._anilist_error_until.pop(anime_title, None)
+                return info
+            if status == 'error':
+                # Transient failure: cool down briefly before retrying instead of poisoning the cache
+                self._anilist_error_until[anime_title] = time.time() + self.THUMBNAIL_ERROR_TTL
+                return None
+
+        self.anilist_cache[anime_title] = None
+        self._anilist_error_until.pop(anime_title, None)
         return None
+
+    def get_anime_thumbnail(self, anime_title):
+        """Fetch anime thumbnail from AniList API with caching."""
+        info = self.get_anime_anilist_info(anime_title)
+        return info.get('cover') if info else None
 
     def _send_discord_update(self, activity_data):
         if not self.is_connected or not self.rpc or not activity_data:
@@ -681,10 +740,47 @@ class EnhancedAnimeRichPresence:
                 discord_activity['start'] = self.session_start_time
 
             if not privacy_mode:
-                thumbnail_url = activity_data.get('coverArt') or self.get_anime_thumbnail(title)
+                anilist_info = self.get_anime_anilist_info(title)
+                thumbnail_url = activity_data.get('coverArt') or (anilist_info.get('cover') if anilist_info else None)
                 if thumbnail_url:
                     discord_activity['large_image'] = thumbnail_url
                     discord_activity['large_text'] = title
+
+                watch_url_field = self._sanitize_discord_url(
+                    activity_data.get('url'),
+                    max_length=self.DISCORD_FIELD_URL_MAX_LEN
+                )
+                watch_url_btn = self._sanitize_discord_url(
+                    activity_data.get('url'),
+                    max_length=self.DISCORD_BUTTON_URL_MAX_LEN
+                )
+                anilist_raw_url = anilist_info.get('site_url') if anilist_info else None
+                anilist_url_field = self._sanitize_discord_url(
+                    anilist_raw_url,
+                    max_length=self.DISCORD_FIELD_URL_MAX_LEN
+                )
+                anilist_url_btn = self._sanitize_discord_url(
+                    anilist_raw_url,
+                    max_length=self.DISCORD_BUTTON_URL_MAX_LEN
+                )
+
+                discord_activity['details_url'] = watch_url_field or anilist_url_field
+                discord_activity['state_url'] = watch_url_field
+                discord_activity['large_url'] = anilist_url_field or watch_url_field
+
+                buttons = []
+                if watch_url_btn:
+                    buttons.append({
+                        'label': self._build_watch_button_label(activity_data.get('site'), show_site_badge),
+                        'url': watch_url_btn
+                    })
+                if anilist_url_btn:
+                    buttons.append({
+                        'label': self.ANILIST_BUTTON_LABEL,
+                        'url': anilist_url_btn
+                    })
+                if buttons:
+                    discord_activity['buttons'] = buttons
 
             # Abort if /clear was called while waiting on AniList network lookup
             with self._state_lock:
