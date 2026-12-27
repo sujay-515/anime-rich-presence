@@ -12,6 +12,7 @@ import logging
 import os
 import queue
 import re
+import signal
 import struct
 import sys
 import threading
@@ -81,7 +82,7 @@ class EnhancedAnimeRichPresence:
     THUMBNAIL_ERROR_TTL = 60.0
     MAX_NATIVE_MESSAGE_BYTES = 1_048_576
 
-    def __init__(self, verbose=False, native_mode=False, native_out=None):
+    def __init__(self, verbose=False, native_mode=False, native_out=None, on_status_change=None):
         self.client_id = os.environ.get("DISCORD_CLIENT_ID", "1421704557830078464")
         self.host = os.environ.get("HOST", "localhost")
         self.port = int(os.environ.get("PORT", "3000"))
@@ -89,6 +90,11 @@ class EnhancedAnimeRichPresence:
         self.native_mode = native_mode
         self._native_out = native_out
         self._native_write_lock = threading.Lock()
+        self._on_status_change = on_status_change
+        self._http_server = None
+        self._http_server_lock = threading.Lock()
+        self._cleaned_up = False
+        self._cleanup_lock = threading.Lock()
 
         activity_map = {
             "playing": ActivityType.PLAYING,
@@ -219,6 +225,12 @@ class EnhancedAnimeRichPresence:
 
     def _broadcast_status(self):
         status_payload = self._get_status_payload()
+        if callable(self._on_status_change):
+            try:
+                self._on_status_change(status_payload)
+            except Exception as e:
+                logger.debug(f"Status callback error: {e}")
+
         if self.native_mode:
             self._write_native_message({'type': 'status', **status_payload})
             return
@@ -766,20 +778,45 @@ class EnhancedAnimeRichPresence:
         return f"{mins}:{secs:02d}"
 
     def run(self):
+        from werkzeug.serving import make_server
+
+        if not self.verbose:
+            logging.getLogger('werkzeug').setLevel(logging.WARNING)
+
         logger.info(f"🚀 Starting Enhanced Anime Rich Presence server on http://{self.host}:{self.port}")
         logger.info(f"🔌 Caching: Enabled. Verbose logs: {'Enabled' if self.verbose else 'Disabled (State changes only)'}")
 
+        server = make_server(self.host, self.port, self.flask_app, threaded=True)
+        with self._http_server_lock:
+            self._http_server = server
+
         try:
-            self.flask_app.run(
-                host=self.host,
-                port=self.port,
-                debug=False,
-                use_reloader=False,
-                threaded=True
-            )
+            server.serve_forever()
         except KeyboardInterrupt:
             logger.info("\n🛑 Shutting down...")
+        finally:
+            with self._http_server_lock:
+                self._http_server = None
+            try:
+                server.server_close()
+            except Exception:
+                pass
             self.cleanup()
+
+    def stop_http_server(self):
+        """Gracefully stop the running HTTP server from another thread or signal handler."""
+        self._stop_event.set()
+        with self._http_server_lock:
+            server = self._http_server
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
 
     def run_native(self):
         """Run as a Chrome/Brave Native Messaging host over stdin/stdout."""
@@ -830,6 +867,11 @@ class EnhancedAnimeRichPresence:
             self.cleanup()
 
     def cleanup(self):
+        with self._cleanup_lock:
+            if self._cleaned_up:
+                return
+            self._cleaned_up = True
+
         self._stop_event.set()
         with self._sse_lock:
             for q in self._sse_clients:
@@ -876,6 +918,13 @@ def main():
     print("=" * 50)
 
     app = EnhancedAnimeRichPresence(verbose=args.verbose)
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum, _frame):
+            logger.info("🛑 Received SIGTERM, shutting down...")
+            threading.Thread(target=app.stop_http_server, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
     try:
         app.run()
     except Exception as e:
