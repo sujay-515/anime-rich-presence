@@ -12,21 +12,44 @@ import logging
 import os
 import queue
 import re
+import struct
+import sys
 import threading
 import time
 from datetime import datetime
-from flask import Flask, Response, request, jsonify
-from flask_cors import CORS
 from pypresence import Presence
 from pypresence.types import ActivityType, StatusDisplayType
 import requests
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    datefmt='%H:%M:%S'
-)
 logger = logging.getLogger(__name__)
+
+
+def configure_logging(native_mode=False):
+    """Configure logging safely (never write logs to stdout in native messaging mode)."""
+    fmt = '%(asctime)s - %(levelname)s - %(message)s'
+    datefmt = '%H:%M:%S'
+    handlers = []
+
+    if native_mode:
+        if sys.platform == 'darwin':
+            log_path = os.path.expanduser('~/Library/Logs/anime-rich-presence.log')
+        else:
+            log_path = os.path.expanduser('~/.local/state/anime-rich-presence.log')
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            handlers.append(logging.FileHandler(log_path, encoding='utf-8'))
+        except OSError:
+            handlers.append(logging.StreamHandler(sys.stderr))
+    else:
+        handlers.append(logging.StreamHandler(sys.stderr))
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format=fmt,
+        datefmt=datefmt,
+        handlers=handlers,
+        force=True
+    )
 
 
 def load_env_file(env_path=".env"):
@@ -56,12 +79,16 @@ class EnhancedAnimeRichPresence:
     HEARTBEAT_INTERVAL = 3.0
     DISCORD_UPDATE_MIN_INTERVAL = 15.0
     THUMBNAIL_ERROR_TTL = 60.0
+    MAX_NATIVE_MESSAGE_BYTES = 1_048_576
 
-    def __init__(self, verbose=False):
+    def __init__(self, verbose=False, native_mode=False, native_out=None):
         self.client_id = os.environ.get("DISCORD_CLIENT_ID", "1421704557830078464")
         self.host = os.environ.get("HOST", "localhost")
         self.port = int(os.environ.get("PORT", "3000"))
         self.verbose = verbose
+        self.native_mode = native_mode
+        self._native_out = native_out
+        self._native_write_lock = threading.Lock()
 
         activity_map = {
             "playing": ActivityType.PLAYING,
@@ -108,6 +135,19 @@ class EnhancedAnimeRichPresence:
         self._thumbnail_error_until = {}
         self.last_logged_state = None
 
+        self.flask_app = None
+        if not self.native_mode:
+            self.setup_http_server()
+
+        # Start dedicated single-thread Discord RPC worker
+        self.rpc_thread = threading.Thread(target=self._rpc_worker, name="DiscordRPCWorker", daemon=True)
+        self.rpc_thread.start()
+
+    def setup_http_server(self):
+        """Lazily initialize Flask HTTP bridge for --http fallback mode."""
+        from flask import Flask, Response, request, jsonify
+        from flask_cors import CORS
+
         self.flask_app = Flask(__name__)
         CORS(self.flask_app, origins=[
             "https://reanime.cz",
@@ -122,11 +162,7 @@ class EnhancedAnimeRichPresence:
             "moz-extension://*"
         ])
 
-        self.setup_routes()
-
-        # Start dedicated single-thread Discord RPC worker
-        self.rpc_thread = threading.Thread(target=self._rpc_worker, name="DiscordRPCWorker", daemon=True)
-        self.rpc_thread.start()
+        self._register_routes(Response, request, jsonify)
 
     def _get_status_payload(self):
         with self._state_lock:
@@ -138,8 +174,56 @@ class EnhancedAnimeRichPresence:
                 'timestamp': datetime.now().isoformat()
             }
 
+    def _write_native_message(self, payload):
+        """Write a single length-prefixed JSON message to Chrome Native Messaging stdout."""
+        if not self._native_out:
+            return False
+        try:
+            encoded = json.dumps(payload).encode('utf-8')
+            if len(encoded) > self.MAX_NATIVE_MESSAGE_BYTES:
+                logger.warning("Skipping oversized native message (%d bytes)", len(encoded))
+                return False
+            frame = struct.pack('<I', len(encoded)) + encoded
+            with self._native_write_lock:
+                self._native_out.write(frame)
+                self._native_out.flush()
+            return True
+        except (BrokenPipeError, OSError, ValueError):
+            return False
+
+    def _read_exact(self, stream, size):
+        """Read exact byte count from a binary stream, returning None on EOF."""
+        chunks = []
+        remaining = size
+        while remaining > 0:
+            chunk = stream.read(remaining)
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b''.join(chunks)
+
+    def _read_native_message(self):
+        """Read one length-prefixed JSON message from stdin, returning None on EOF."""
+        raw_len = self._read_exact(sys.stdin.buffer, 4)
+        if raw_len is None:
+            return None
+        msg_len = struct.unpack('<I', raw_len)[0]
+        if msg_len == 0 or msg_len > self.MAX_NATIVE_MESSAGE_BYTES:
+            logger.warning("Invalid native message length: %d", msg_len)
+            return None
+        raw_body = self._read_exact(sys.stdin.buffer, msg_len)
+        if raw_body is None:
+            return None
+        return json.loads(raw_body.decode('utf-8'))
+
     def _broadcast_status(self):
-        payload = json.dumps(self._get_status_payload())
+        status_payload = self._get_status_payload()
+        if self.native_mode:
+            self._write_native_message({'type': 'status', **status_payload})
+            return
+
+        payload = json.dumps(status_payload)
         with self._sse_lock:
             clients = list(self._sse_clients)
         for q in clients:
@@ -153,7 +237,45 @@ class EnhancedAnimeRichPresence:
             except Exception:
                 pass
 
-    def setup_routes(self):
+    def _process_update(self, data):
+        """Validate and enqueue an anime activity update (shared by HTTP and native modes)."""
+        if not isinstance(data, dict) or not data.get('title'):
+            return False, {'success': False, 'error': 'No valid activity data provided'}
+
+        is_diff = self.is_state_different(data, self.last_logged_state)
+        if self.verbose or is_diff:
+            logger.info(f"RECEIVED DATA: {json.dumps(data, indent=2)}")
+
+        if is_diff:
+            self.last_logged_state = data
+
+        with self._state_lock:
+            self.pending_raw_data = data
+            discord_ready = self.is_connected
+
+        if self._should_push_to_discord(data):
+            self.rpc_queue.put(('update', data))
+
+        return True, {
+            'success': True,
+            'discord': discord_ready,
+            'queued': not discord_ready
+        }
+
+    def _process_clear(self, done_event=None):
+        """Clear tracked activity state and enqueue a Discord RPC clear."""
+        with self._state_lock:
+            self.pending_raw_data = None
+            self.current_activity = None
+            self.last_discord_raw = None
+            self.current_start_time = None
+            self.session_start_time = None
+            self.last_session_label = None
+            self.last_logged_state = None
+
+        self.rpc_queue.put(('clear', done_event))
+
+    def _register_routes(self, Response, request, jsonify):
         """Setup Flask API routes."""
 
         @self.flask_app.route('/status', methods=['GET'])
@@ -194,30 +316,8 @@ class EnhancedAnimeRichPresence:
         @self.flask_app.route('/update', methods=['POST'])
         def update_activity():
             try:
-                data = request.get_json()
-                if not data or not data.get('title'):
-                    return jsonify({'success': False, 'error': 'No valid activity data provided'}), 400
-
-                is_diff = self.is_state_different(data, self.last_logged_state)
-                if self.verbose or is_diff:
-                    logger.info(f"RECEIVED DATA: {json.dumps(data, indent=2)}")
-
-                if is_diff:
-                    self.last_logged_state = data
-
-                with self._state_lock:
-                    self.pending_raw_data = data
-                    discord_ready = self.is_connected
-
-                if self._should_push_to_discord(data):
-                    self.rpc_queue.put(('update', data))
-
-                return jsonify({
-                    'success': True,
-                    'discord': discord_ready,
-                    'queued': not discord_ready
-                })
-
+                ok, result = self._process_update(request.get_json())
+                return jsonify(result), (200 if ok else 400)
             except Exception as e:
                 logger.error(f"Failed to handle update request: {e}")
                 return jsonify({'success': False, 'error': str(e)}), 500
@@ -225,16 +325,7 @@ class EnhancedAnimeRichPresence:
         @self.flask_app.route('/clear', methods=['POST'])
         def clear_activity():
             try:
-                with self._state_lock:
-                    self.pending_raw_data = None
-                    self.current_activity = None
-                    self.last_discord_raw = None
-                    self.current_start_time = None
-                    self.session_start_time = None
-                    self.last_session_label = None
-                    self.last_logged_state = None
-
-                self.rpc_queue.put(('clear', None))
+                self._process_clear()
                 return jsonify({'success': True, 'message': 'Activity cleared'})
             except Exception as e:
                 logger.error(f"Failed to handle clear request: {e}")
@@ -389,6 +480,7 @@ class EnhancedAnimeRichPresence:
                 break
 
             # Coalesce queued updates so bursts only send the freshest state
+            clear_events = [payload] if (cmd == 'clear' and isinstance(payload, threading.Event)) else []
             if cmd in ('update', 'clear'):
                 while True:
                     try:
@@ -396,10 +488,14 @@ class EnhancedAnimeRichPresence:
                         if next_cmd == 'shutdown':
                             cmd = 'shutdown'
                             break
+                        if next_cmd == 'clear' and isinstance(next_payload, threading.Event):
+                            clear_events.append(next_payload)
                         cmd, payload = next_cmd, next_payload
                     except queue.Empty:
                         break
                 if cmd == 'shutdown':
+                    for ev in clear_events:
+                        ev.set()
                     break
 
             if not self.is_connected:
@@ -409,6 +505,9 @@ class EnhancedAnimeRichPresence:
                 self._send_discord_update(payload)
             elif cmd == 'clear' and self.is_connected:
                 self._send_discord_clear()
+
+            for ev in clear_events:
+                ev.set()
 
         self._send_discord_clear()
         self._close_rpc_socket()
@@ -682,6 +781,54 @@ class EnhancedAnimeRichPresence:
             logger.info("\n🛑 Shutting down...")
             self.cleanup()
 
+    def run_native(self):
+        """Run as a Chrome/Brave Native Messaging host over stdin/stdout."""
+        logger.info("🚀 Starting Anime Rich Presence in Native Messaging mode")
+        self._broadcast_status()
+
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    msg = self._read_native_message()
+                except Exception as e:
+                    logger.warning(f"Failed to decode native message: {e}")
+                    break
+
+                if msg is None:
+                    break
+
+                if not isinstance(msg, dict):
+                    continue
+
+                msg_type = msg.get('type')
+                req_id = msg.get('reqId')
+
+                if msg_type == 'update':
+                    ok, result = self._process_update(msg.get('data'))
+                    reply = {'type': 'ack', **result}
+                    if req_id is not None:
+                        reply['reqId'] = req_id
+                    if not ok:
+                        reply['success'] = False
+                    self._write_native_message(reply)
+                elif msg_type == 'clear':
+                    done_event = threading.Event()
+                    self._process_clear(done_event=done_event)
+                    done_event.wait(timeout=2.0)
+                    reply = {'type': 'cleared', 'success': True}
+                    if req_id is not None:
+                        reply['reqId'] = req_id
+                    self._write_native_message(reply)
+                elif msg_type in ('status', 'ping'):
+                    reply = {'type': 'status', **self._get_status_payload()}
+                    if req_id is not None:
+                        reply['reqId'] = req_id
+                    self._write_native_message(reply)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.cleanup()
+
     def cleanup(self):
         self._stop_event.set()
         with self._sse_lock:
@@ -699,7 +846,24 @@ class EnhancedAnimeRichPresence:
 def main():
     parser = argparse.ArgumentParser(description="Enhanced Anime Rich Presence")
     parser.add_argument('--verbose', action='store_true', help='Enable verbose progress logging')
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument('--native', action='store_true', help='Run as a Chromium Native Messaging host (stdin/stdout)')
+    mode_group.add_argument('--http', action='store_true', help='Run as a local Flask HTTP bridge (default)')
     args = parser.parse_args()
+
+    if args.native:
+        native_out = sys.stdout.buffer
+        sys.stdout = sys.stderr
+        configure_logging(native_mode=True)
+        app = EnhancedAnimeRichPresence(verbose=args.verbose, native_mode=True, native_out=native_out)
+        try:
+            app.run_native()
+        except Exception as e:
+            logger.error(f"Fatal native host error: {e}")
+            return 1
+        return 0
+
+    configure_logging(native_mode=False)
 
     print("🎌 Enhanced Anime Rich Presence")
     print("=" * 50)

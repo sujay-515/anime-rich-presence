@@ -2,13 +2,15 @@
   "manifest_version": 3,
   "name": "Anime Rich Presence",
   "version": "2.2.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArgK7WxjK9kTuEpSWv6FLrzjI5yeChz/Kgvm6S5e5p7OkVmb2b+q6zjepO5ENe/VZfVmZfbjueiJvBO6ps+wmmRCgt0GcnIqguohfLKtpbIOBAo/JH7BrcdQyDhetlTYPnm9C4FEfFdaxhVAsm+KPt6d8TM7VyIM55Xcj7ts33lKOy4g430/ZKdlB45n097wihbVQGYN6dNsjpsggSYFBC5umBeiHzKCGnz/8KsgrpV7dAmQ5Z/JIhHWR3FMAg2XqKT41IcN0OGaLAVwrj/ivEdTx/Lw1YdD0RJBNTaE0v5YMjRmoWhwCa2jdDrT+6GYWVjULNBUlJDeqBH5ZSuq/2QIDAQAB",
   "description": "Show what anime you're watching on Discord with Rich Presence (Re:Anime, KotoPlay, Miruro, Gotaku & AnimePahe)",
   "permissions": [
     "activeTab",
     "storage",
     "scripting",
     "alarms",
-    "webNavigation"
+    "webNavigation",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "<all_urls>"

@@ -47,7 +47,7 @@ The app works out of the box using the default client ID and `ActivityType.WATCH
 
 ---
 
-### 2. Run the Desktop Backend
+### 2. Set Up the Desktop Backend
 
 Requires Python 3.8+:
 
@@ -63,8 +63,25 @@ cp .env.example .env
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
+```
 
-# 4. Start the application
+Choose whichever launch mode you prefer:
+
+#### Option A: Native Messaging *(Recommended — Zero Terminal, Auto-Starts on Anime Tabs)*
+Register the native host once so Brave / Chrome / Arc / Edge launches the Python helper automatically **only** when you open a supported anime tab (or the extension popup), and shuts it down 5 seconds after the last anime tab closes:
+
+```bash
+# Auto-detect installed Chromium browsers (or pass --browser brave / chrome / all)
+./install_native_host.sh
+```
+
+- Logs are written to `~/Library/Logs/anime-rich-presence.log` (macOS) or `~/.local/state/anime-rich-presence.log` (Linux).
+- To uninstall later: `./install_native_host.sh --uninstall`.
+
+#### Option B: Local HTTP Server *(Fallback / Debugging)*
+If you prefer not to register a native host (or want to debug with `curl`), the extension automatically falls back to the local HTTP bridge:
+
+```bash
 ./run.sh
 ```
 

@@ -1,6 +1,10 @@
 // background.js - MV3-safe state manager & Discord bridge
 
 const SUPPORTED_SITE_REGEX = /(?:^|\.)(?:miruro|reanime|kotoplay|gotaku|animepahe)\./i;
+const NATIVE_HOST_NAME = 'com.anime_rich_presence.host';
+const NATIVE_IDLE_DISCONNECT_MS = 5000;
+const NATIVE_CLEAR_TIMEOUT_MS = 2000;
+const NATIVE_RETRY_COOLDOWN_MS = 10000;
 
 function isSupportedAnimeUrl(url) {
     if (!url || !/^https?:\/\//i.test(url)) return false;
@@ -21,6 +25,12 @@ class BackgroundService {
         this.sseActive = false;
         this.sseRetryMs = 2000;
         this.sseRetryTimer = null;
+        this.nativePort = null;
+        this.nativePending = new Map();
+        this.nativeReqCounter = 0;
+        this.idleDisconnectTimer = null;
+        this.nativeRetryAfter = 0;
+        this.nativeInstalled = null;
         this.init();
     }
 
@@ -110,13 +120,18 @@ class BackgroundService {
 
         if (chrome.runtime.onStartup) {
             chrome.runtime.onStartup.addListener(() => {
-                this.enqueue(() => this.getStatus(true));
+                this.enqueue(async () => {
+                    await this.loadNativeHint();
+                    await this.getStatus(true, false);
+                });
             });
         }
 
-        // Update toolbar icon state & open live SSE stream on service worker wake
-        this.enqueue(() => this.getStatus(true));
-        this.ensureEventStream();
+        // Update toolbar icon state on service worker wake (Option A: do not spawn native host while idle)
+        this.enqueue(async () => {
+            await this.loadNativeHint();
+            await this.getStatus(true, false);
+        });
 
         chrome.runtime.onInstalled.addListener(async () => {
             console.log('Extension loaded/updated. Injecting into open anime tabs...');
@@ -280,7 +295,7 @@ class BackgroundService {
                 });
 
             case 'GET_STATUS':
-                return this.enqueue(async () => this.getStatus(true));
+                return this.enqueue(async () => this.getStatus(true, true));
 
             default:
                 return { success: false, error: 'Unknown message type' };
@@ -368,7 +383,166 @@ class BackgroundService {
         await this.sendToServer(activityData);
     }
 
-    async updateToolbarIcon(connected, discord, currentAnime) {
+    async loadNativeHint() {
+        if (this.nativeInstalled !== null) return this.nativeInstalled;
+        try {
+            const data = await chrome.storage.local.get(['nativeHostInstalled']);
+            if (typeof data.nativeHostInstalled === 'boolean') {
+                this.nativeInstalled = data.nativeHostInstalled;
+            }
+        } catch (e) {}
+        return this.nativeInstalled;
+    }
+
+    async saveNativeHint(installed) {
+        if (this.nativeInstalled === installed) return;
+        this.nativeInstalled = installed;
+        try {
+            await chrome.storage.local.set({ nativeHostInstalled: installed });
+        } catch (e) {}
+    }
+
+    cancelIdleDisconnect() {
+        if (this.idleDisconnectTimer) {
+            clearTimeout(this.idleDisconnectTimer);
+            this.idleDisconnectTimer = null;
+        }
+    }
+
+    scheduleIdleDisconnect(delayMs = NATIVE_IDLE_DISCONNECT_MS) {
+        this.cancelIdleDisconnect();
+        if (!this.nativePort) return;
+        this.idleDisconnectTimer = setTimeout(() => {
+            this.idleDisconnectTimer = null;
+            this.enqueue(async () => {
+                if (!this.nativePort) return;
+                const store = await this.loadState();
+                await this.pruneClosedTabs(store);
+                if (Object.keys(store.tabStates).length === 0) {
+                    await this.disconnectNativePort('idle');
+                }
+            });
+        }, delayMs);
+    }
+
+    async disconnectNativePort(reason = 'idle') {
+        this.cancelIdleDisconnect();
+        const port = this.nativePort;
+        this.nativePort = null;
+
+        for (const [, entry] of this.nativePending) {
+            clearTimeout(entry.timer);
+            entry.reject(new Error(`Native host disconnected (${reason})`));
+        }
+        this.nativePending.clear();
+
+        if (port) {
+            try {
+                port.disconnect();
+            } catch (e) {}
+        }
+
+        if (reason === 'idle') {
+            const store = await this.loadState();
+            store.lastServerOk = false;
+            store.lastDiscordOk = false;
+            await this.saveState(store);
+            await this.updateToolbarIcon(false, false, null, true);
+        }
+    }
+
+    ensureNativePort() {
+        if (this.nativePort) return this.nativePort;
+        if (!chrome.runtime || typeof chrome.runtime.connectNative !== 'function') {
+            return null;
+        }
+        if (Date.now() < this.nativeRetryAfter) {
+            return null;
+        }
+
+        try {
+            const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+            this.nativePort = port;
+
+            port.onMessage.addListener((msg) => {
+                if (!msg || typeof msg !== 'object') return;
+                this.saveNativeHint(true);
+
+                if (msg.reqId !== undefined && this.nativePending.has(msg.reqId)) {
+                    const entry = this.nativePending.get(msg.reqId);
+                    this.nativePending.delete(msg.reqId);
+                    clearTimeout(entry.timer);
+                    entry.resolve(msg);
+                }
+
+                if (msg.type === 'status') {
+                    this.enqueue(() => this.applyServerStatus(
+                        Boolean(msg.connected),
+                        Boolean(msg.discord),
+                        true
+                    ));
+                }
+            });
+
+            port.onDisconnect.addListener(() => {
+                const lastErr = chrome.runtime.lastError ? chrome.runtime.lastError.message : '';
+                if (this.nativePort === port) {
+                    this.nativePort = null;
+                }
+                this.cancelIdleDisconnect();
+
+                for (const [, entry] of this.nativePending) {
+                    clearTimeout(entry.timer);
+                    entry.reject(new Error(lastErr || 'Native host disconnected'));
+                }
+                this.nativePending.clear();
+
+                const missingHost = /not found|forbidden|disallowed|access/i.test(lastErr);
+                if (missingHost) {
+                    this.nativeRetryAfter = Date.now() + NATIVE_RETRY_COOLDOWN_MS;
+                    this.saveNativeHint(false);
+                } else if (lastErr) {
+                    this.nativeRetryAfter = Date.now() + 2000;
+                }
+            });
+
+            return port;
+        } catch (err) {
+            this.nativeRetryAfter = Date.now() + NATIVE_RETRY_COOLDOWN_MS;
+            this.saveNativeHint(false);
+            return null;
+        }
+    }
+
+    sendNativeRequest(payload, timeoutMs = 3000) {
+        this.cancelIdleDisconnect();
+        const port = this.ensureNativePort();
+        if (!port) {
+            return Promise.reject(new Error('Native host unavailable'));
+        }
+
+        const reqId = ++this.nativeReqCounter;
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                if (this.nativePending.has(reqId)) {
+                    this.nativePending.delete(reqId);
+                    reject(new Error('Native host request timed out'));
+                }
+            }, timeoutMs);
+
+            this.nativePending.set(reqId, { resolve, reject, timer });
+
+            try {
+                port.postMessage(Object.assign({}, payload, { reqId }));
+            } catch (err) {
+                clearTimeout(timer);
+                this.nativePending.delete(reqId);
+                reject(err);
+            }
+        });
+    }
+
+    async updateToolbarIcon(connected, discord, currentAnime, nativeStandby = false) {
         let mode = 'dim';
         let title = 'Anime Rich Presence • Desktop App Disconnected';
 
@@ -380,6 +554,9 @@ class BackgroundService {
         } else if (connected) {
             mode = 'standby';
             title = 'Anime Rich Presence • Waiting for Discord';
+        } else if (nativeStandby) {
+            mode = 'dim';
+            title = 'Anime Rich Presence • Standby (starts on anime tabs)';
         }
 
         const iconKey = `${mode}|${title}`;
@@ -401,6 +578,18 @@ class BackgroundService {
 
     async sendToServer(activityData) {
         if (!activityData || !activityData.title) return false;
+
+        try {
+            const res = await this.sendNativeRequest({ type: 'update', data: activityData }, 3000);
+            if (res && res.success) {
+                await this.saveNativeHint(true);
+                await this.updateToolbarIcon(true, Boolean(res.discord), activityData);
+                return true;
+            }
+        } catch (err) {
+            // Fall back to HTTP server mode if native host is unavailable
+        }
+
         try {
             const res = await fetch(`${this.serverUrl}/update`, {
                 method: 'POST',
@@ -410,6 +599,7 @@ class BackgroundService {
             if (res.ok) {
                 const body = await res.json().catch(() => ({}));
                 await this.updateToolbarIcon(true, Boolean(body.discord), activityData);
+                this.ensureEventStream();
                 return true;
             }
             return false;
@@ -420,18 +610,37 @@ class BackgroundService {
     }
 
     async clearServerActivity() {
+        if (this.nativePort) {
+            try {
+                await this.sendNativeRequest({ type: 'clear' }, NATIVE_CLEAR_TIMEOUT_MS);
+            } catch (err) {}
+            this.scheduleIdleDisconnect(NATIVE_IDLE_DISCONNECT_MS);
+            return;
+        }
+
         try {
             await fetch(`${this.serverUrl}/clear`, { method: 'POST' });
         } catch (err) {}
     }
 
     async checkAndResyncIfNeeded() {
-        await this.getStatus(true);
-        this.ensureEventStream();
+        await this.loadNativeHint();
+        const store = await this.loadState();
+        await this.pruneClosedTabs(store);
+        const hasTabs = Object.keys(store.tabStates).length > 0;
+
+        if (this.nativePort && !hasTabs) {
+            this.scheduleIdleDisconnect(NATIVE_IDLE_DISCONNECT_MS);
+        }
+
+        await this.getStatus(true, hasTabs);
+        if (!this.nativePort && this.nativeInstalled !== true) {
+            this.ensureEventStream();
+        }
     }
 
     ensureEventStream() {
-        if (this.sseActive) return;
+        if (this.sseActive || this.nativePort) return;
         if (this.sseRetryTimer) {
             clearTimeout(this.sseRetryTimer);
             this.sseRetryTimer = null;
@@ -483,20 +692,25 @@ class BackgroundService {
             // Stream closed or backend offline -> immediately dim toolbar icon
         } finally {
             this.sseActive = false;
-            await this.enqueue(() => this.applyServerStatus(false, false, false));
-            this.sseRetryTimer = setTimeout(() => this.ensureEventStream(), this.sseRetryMs);
-            this.sseRetryMs = Math.min(15000, this.sseRetryMs * 2);
+            if (!this.nativePort) {
+                const standby = this.nativeInstalled === true;
+                await this.enqueue(() => this.applyServerStatus(false, false, false, standby));
+                if (!standby) {
+                    this.sseRetryTimer = setTimeout(() => this.ensureEventStream(), this.sseRetryMs);
+                    this.sseRetryMs = Math.min(15000, this.sseRetryMs * 2);
+                }
+            }
         }
     }
 
-    async applyServerStatus(connected, discord, resyncOnReconnect = false) {
+    async applyServerStatus(connected, discord, resyncOnReconnect = false, nativeStandby = false) {
         const store = await this.loadState();
         const reconnected = (!store.lastServerOk && connected) || (!store.lastDiscordOk && discord);
         store.lastServerOk = connected;
         store.lastDiscordOk = discord;
         await this.saveState(store);
 
-        await this.updateToolbarIcon(connected, discord, store.currentActivity);
+        await this.updateToolbarIcon(connected, discord, store.currentActivity, nativeStandby);
 
         if (resyncOnReconnect && reconnected && connected && Object.keys(store.tabStates).length > 0) {
             await this.syncBestTab(store);
@@ -505,11 +719,39 @@ class BackgroundService {
         return {
             connected,
             discord,
-            currentAnime: store.currentActivity
+            currentAnime: store.currentActivity,
+            standby: nativeStandby && !connected
         };
     }
 
-    async getStatus(resyncOnReconnect = false) {
+    async getStatus(resyncOnReconnect = false, wakeNative = false) {
+        await this.loadNativeHint();
+        const store = await this.loadState();
+        const hasTabs = Object.keys(store.tabStates).length > 0;
+
+        if (this.nativePort || wakeNative) {
+            try {
+                const data = await this.sendNativeRequest({ type: 'status' }, 3000);
+                await this.saveNativeHint(true);
+                const result = await this.applyServerStatus(
+                    Boolean(data.connected),
+                    Boolean(data.discord),
+                    resyncOnReconnect,
+                    false
+                );
+                if (!hasTabs) {
+                    this.scheduleIdleDisconnect(NATIVE_IDLE_DISCONNECT_MS);
+                }
+                return result;
+            } catch (err) {
+                // Fall back to HTTP status probe if native host is unavailable
+            }
+        }
+
+        if (!wakeNative && this.nativeInstalled === true && !hasTabs) {
+            return this.applyServerStatus(false, false, false, true);
+        }
+
         let connected = false;
         let discord = false;
 
@@ -519,10 +761,11 @@ class BackgroundService {
                 const data = await res.json();
                 connected = Boolean(data.connected);
                 discord = Boolean(data.discord);
+                this.ensureEventStream();
             }
         } catch (err) {}
 
-        return this.applyServerStatus(connected, discord, resyncOnReconnect);
+        return this.applyServerStatus(connected, discord, resyncOnReconnect, false);
     }
 }
 
