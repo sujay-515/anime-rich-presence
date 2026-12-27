@@ -1,6 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+
+if [ -z "${TMPDIR:-}" ]; then
+    if [ -x "/usr/bin/getconf" ]; then
+        TMPDIR="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+    fi
+    export TMPDIR="${TMPDIR:-/tmp}"
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if [ -x "$SCRIPT_DIR/venv/bin/python" ]; then

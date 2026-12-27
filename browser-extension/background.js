@@ -31,6 +31,7 @@ class BackgroundService {
         this.idleDisconnectTimer = null;
         this.nativeRetryAfter = 0;
         this.nativeInstalled = null;
+        this.lastNativeError = '';
         this.init();
     }
 
@@ -295,7 +296,12 @@ class BackgroundService {
                 });
 
             case 'GET_STATUS':
-                return this.enqueue(async () => this.getStatus(true, true));
+                return this.enqueue(async () => {
+                    if (message.forceRetry) {
+                        this.nativeRetryAfter = 0;
+                    }
+                    return this.getStatus(true, true);
+                });
 
             default:
                 return { success: false, error: 'Unknown message type' };
@@ -466,6 +472,7 @@ class BackgroundService {
 
             port.onMessage.addListener((msg) => {
                 if (!msg || typeof msg !== 'object') return;
+                this.lastNativeError = '';
                 this.saveNativeHint(true);
 
                 if (msg.reqId !== undefined && this.nativePending.has(msg.reqId)) {
@@ -486,6 +493,10 @@ class BackgroundService {
 
             port.onDisconnect.addListener(() => {
                 const lastErr = chrome.runtime.lastError ? chrome.runtime.lastError.message : '';
+                if (lastErr) {
+                    this.lastNativeError = lastErr;
+                    console.warn('Anime Rich Presence [Native]:', lastErr);
+                }
                 if (this.nativePort === port) {
                     this.nativePort = null;
                 }
@@ -508,6 +519,8 @@ class BackgroundService {
 
             return port;
         } catch (err) {
+            this.lastNativeError = err && err.message ? err.message : String(err);
+            console.warn('Anime Rich Presence [Native]:', this.lastNativeError);
             this.nativeRetryAfter = Date.now() + NATIVE_RETRY_COOLDOWN_MS;
             this.saveNativeHint(false);
             return null;
@@ -720,7 +733,8 @@ class BackgroundService {
             connected,
             discord,
             currentAnime: store.currentActivity,
-            standby: nativeStandby && !connected
+            standby: nativeStandby && !connected,
+            nativeError: connected ? '' : this.lastNativeError
         };
     }
 

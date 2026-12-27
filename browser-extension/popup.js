@@ -71,7 +71,7 @@ class PopupController {
 
     async init() {
         document.getElementById('refreshBtn').addEventListener('click', () => {
-            this.loadStatus();
+            this.loadStatus(true);
         });
 
         document.getElementById('clearBtn').addEventListener('click', () => {
@@ -112,9 +112,10 @@ class PopupController {
         }
     }
 
-    async loadStatus() {
+    async loadStatus(forceRetry = false) {
         try {
-            const response = await chrome.runtime.sendMessage({ type: 'GET_STATUS' });
+            const msg = forceRetry ? { type: 'GET_STATUS', forceRetry: true } : { type: 'GET_STATUS' };
+            const response = await chrome.runtime.sendMessage(msg);
             this.updateUI(response || {});
         } catch (error) {
             this.updateUI({ connected: false, discord: false, currentAnime: null });
@@ -224,12 +225,24 @@ class PopupController {
         if (status.connected && status.discord) {
             document.body.dataset.state = 'active';
             statusText.textContent = 'Live on Discord';
+            statusText.removeAttribute('title');
         } else if (status.connected) {
             document.body.dataset.state = 'standby';
             statusText.textContent = 'Waiting for Discord';
+            statusText.removeAttribute('title');
         } else {
             document.body.dataset.state = 'dim';
-            statusText.textContent = 'Desktop App Offline';
+            if (status.nativeError) {
+                const shortErr = status.nativeError.length > 48
+                    ? `${status.nativeError.slice(0, 48)}…`
+                    : status.nativeError;
+                statusText.textContent = `Offline (${shortErr})`;
+                statusText.title = status.nativeError;
+                console.warn('Native host error:', status.nativeError);
+            } else {
+                statusText.textContent = 'Desktop App Offline';
+                statusText.removeAttribute('title');
+            }
         }
 
         if (status.currentAnime && status.currentAnime.title) {
