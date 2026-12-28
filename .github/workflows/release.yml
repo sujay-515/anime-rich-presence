@@ -34,4 +34,11 @@ jobs:
               --title "$TAG" \
               --generate-notes \
               --latest
+
+            # Keep only the latest GitHub Release visible (Git tags remain intact)
+            for old_tag in $(gh release list --repo "$GITHUB_REPOSITORY" --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName'); do
+              if [ "$old_tag" != "$TAG" ]; then
+                gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --yes || true
+              fi
+            done
           fi
