@@ -5,6 +5,15 @@ const NATIVE_HOST_NAME = 'com.anime_rich_presence.host';
 const NATIVE_IDLE_DISCONNECT_MS = 5000;
 const NATIVE_CLEAR_TIMEOUT_MS = 2000;
 const NATIVE_RETRY_COOLDOWN_MS = 10000;
+const CLEAR_GRACE_MS = 10000;
+const TRANSITION_PAUSE_GRACE_MS = 8000;
+const METADATA_WAIT_MS = 3000;
+const PAUSE_DEBOUNCE_MS = 1500;
+const SESSION_RESUME_WINDOW_MS = 60000;
+
+function isPlaybackActive(playback) {
+    return Boolean(playback && playback.isPlaying && !playback.isPaused && !playback.ended);
+}
 
 function isSupportedAnimeUrl(url) {
     if (!url || !/^https?:\/\//i.test(url)) return false;
@@ -19,7 +28,15 @@ function isSupportedAnimeUrl(url) {
 class BackgroundService {
     constructor() {
         this.serverUrl = 'http://localhost:3000';
-        this.memoryState = { tabStates: {}, currentActivity: null, lastServerOk: false, lastDiscordOk: false };
+        this.memoryState = {
+            tabStates: {},
+            currentActivity: null,
+            lastServerOk: false,
+            lastDiscordOk: false,
+            sessionStartTime: null,
+            sessionEndedAt: null
+        };
+        this.tabTimers = new Map();
         this.lastIconKey = null;
         this.stateQueue = Promise.resolve();
         this.sseActive = false;
@@ -46,10 +63,12 @@ class BackgroundService {
         });
 
         chrome.tabs.onRemoved.addListener((tabId) => {
+            const key = String(tabId);
             this.enqueue(async () => {
+                this.clearTabTimer(key);
                 const store = await this.loadState();
-                if (store.tabStates[tabId]) {
-                    delete store.tabStates[tabId];
+                if (store.tabStates[key]) {
+                    delete store.tabStates[key];
                     await this.saveState(store);
                     await this.syncBestTab(store);
                 }
@@ -59,10 +78,12 @@ class BackgroundService {
         chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
             if (changeInfo.url) {
                 if (!isSupportedAnimeUrl(changeInfo.url)) {
+                    const key = String(tabId);
                     this.enqueue(async () => {
+                        this.clearTabTimer(key);
                         const store = await this.loadState();
-                        if (store.tabStates[tabId]) {
-                            delete store.tabStates[tabId];
+                        if (store.tabStates[key]) {
+                            delete store.tabStates[key];
                             await this.saveState(store);
                             await this.syncBestTab(store);
                         }
@@ -169,15 +190,86 @@ class BackgroundService {
         return this.stateQueue;
     }
 
+    clearTabTimer(tabId) {
+        const key = String(tabId);
+        const timer = this.tabTimers.get(key);
+        if (timer) {
+            clearTimeout(timer);
+            this.tabTimers.delete(key);
+        }
+    }
+
+    clearAllTabTimers() {
+        for (const timer of this.tabTimers.values()) {
+            clearTimeout(timer);
+        }
+        this.tabTimers.clear();
+    }
+
+    scheduleTabDeadline(tabId, deadlineMs) {
+        const key = String(tabId);
+        const delay = Math.max(50, deadlineMs - Date.now());
+        this.clearTabTimer(key);
+        const timer = setTimeout(() => {
+            this.tabTimers.delete(key);
+            this.enqueue(() => this.handleTabDeadline(key));
+        }, delay);
+        this.tabTimers.set(key, timer);
+    }
+
+    sweepExpiredDeadlines(store, now = Date.now()) {
+        let changed = false;
+        for (const [id, state] of Object.entries(store.tabStates)) {
+            if (!state) continue;
+            if (state.pendingClearAt && now >= state.pendingClearAt) {
+                this.clearTabTimer(id);
+                delete store.tabStates[id];
+                changed = true;
+                continue;
+            }
+            if (state.metadataOnlyUntil && now >= state.metadataOnlyUntil) {
+                state.metadataOnlyUntil = null;
+                changed = true;
+            }
+            if (state.transitionUntil && now >= state.transitionUntil) {
+                state.transitionUntil = null;
+                changed = true;
+            }
+            if (state.pauseHoldUntil && now >= state.pauseHoldUntil) {
+                state.pauseHoldUntil = null;
+                state.wasPlaying = false;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    async handleTabDeadline(tabId) {
+        const store = await this.loadState();
+        if (this.sweepExpiredDeadlines(store)) {
+            await this.saveState(store);
+        }
+        await this.syncBestTab(store);
+    }
+
     async loadState() {
         try {
             if (chrome.storage.session) {
-                const data = await chrome.storage.session.get(['tabStates', 'currentActivity', 'lastServerOk', 'lastDiscordOk']);
+                const data = await chrome.storage.session.get([
+                    'tabStates',
+                    'currentActivity',
+                    'lastServerOk',
+                    'lastDiscordOk',
+                    'sessionStartTime',
+                    'sessionEndedAt'
+                ]);
                 return {
                     tabStates: data.tabStates || {},
                     currentActivity: data.currentActivity || null,
                     lastServerOk: Boolean(data.lastServerOk),
-                    lastDiscordOk: Boolean(data.lastDiscordOk)
+                    lastDiscordOk: Boolean(data.lastDiscordOk),
+                    sessionStartTime: data.sessionStartTime || null,
+                    sessionEndedAt: data.sessionEndedAt || null
                 };
             }
         } catch (e) {}
@@ -215,11 +307,53 @@ class BackgroundService {
 
     async handleMessage(message, sender) {
         const tabId = sender.tab ? String(sender.tab.id) : 'default';
+        const now = Date.now();
 
         switch (message.type) {
             case 'ANIME_UPDATE':
                 return this.enqueue(async () => {
                     const store = await this.loadState();
+                    const prev = store.tabStates[tabId] || {};
+                    const wasReloading = Boolean(prev.pendingClearAt);
+                    const prevTitle = prev.metadata && prev.metadata.title;
+                    const prevEp = prev.metadata && prev.metadata.episode;
+                    const episodeChanged = Boolean(
+                        prevTitle && (prevTitle !== message.data.title || prevEp !== message.data.episode)
+                    );
+                    const wasPlaying = Boolean(prev.wasPlaying || isPlaybackActive(prev.playback));
+                    const playback = {
+                        progress: message.data.progress,
+                        duration: message.data.duration,
+                        isPlaying: message.data.isPlaying,
+                        isPaused: message.data.isPaused,
+                        ended: Boolean(message.data.ended)
+                    };
+                    const incomingPlaying = isPlaybackActive(playback);
+
+                    let transitionUntil = null;
+                    if (!incomingPlaying) {
+                        if ((wasReloading || episodeChanged) && (wasPlaying || wasReloading)) {
+                            transitionUntil = now + TRANSITION_PAUSE_GRACE_MS;
+                        } else if (prev.transitionUntil && now < prev.transitionUntil) {
+                            transitionUntil = prev.transitionUntil;
+                        }
+                    }
+
+                    let pauseHoldUntil = null;
+                    if (!incomingPlaying) {
+                        if (playback.ended && wasPlaying) {
+                            pauseHoldUntil = (prev.pauseHoldUntil && now < prev.pauseHoldUntil)
+                                ? prev.pauseHoldUntil
+                                : (now + TRANSITION_PAUSE_GRACE_MS);
+                        } else if (transitionUntil && now < transitionUntil) {
+                            pauseHoldUntil = transitionUntil;
+                        } else if (wasPlaying) {
+                            pauseHoldUntil = (prev.pauseHoldUntil && now < prev.pauseHoldUntil)
+                                ? prev.pauseHoldUntil
+                                : (now + PAUSE_DEBOUNCE_MS);
+                        }
+                    }
+
                     store.tabStates[tabId] = {
                         metadata: {
                             title: message.data.title,
@@ -229,14 +363,17 @@ class BackgroundService {
                             coverArt: message.data.coverArt,
                             themeColor: message.data.themeColor || null
                         },
-                        playback: {
-                            progress: message.data.progress,
-                            duration: message.data.duration,
-                            isPlaying: message.data.isPlaying,
-                            isPaused: message.data.isPaused
-                        },
-                        updatedAt: Date.now()
+                        playback,
+                        updatedAt: now,
+                        pendingClearAt: null,
+                        metadataOnlyUntil: null,
+                        transitionUntil,
+                        pauseHoldUntil,
+                        wasPlaying: incomingPlaying ? true : (pauseHoldUntil ? wasPlaying : false)
                     };
+                    if (incomingPlaying) {
+                        this.clearTabTimer(tabId);
+                    }
                     await this.saveState(store);
                     await this.syncBestTab(store, tabId);
                     return { success: true };
@@ -246,14 +383,26 @@ class BackgroundService {
                 return this.enqueue(async () => {
                     const store = await this.loadState();
                     const prev = store.tabStates[tabId] || {};
+                    const wasReloading = Boolean(prev.pendingClearAt);
                     const prevTitle = prev.metadata && prev.metadata.title;
                     const prevEp = prev.metadata && prev.metadata.episode;
-                    const episodeChanged = prevTitle !== message.data.title || prevEp !== message.data.episode;
+                    const episodeChanged = Boolean(
+                        prevTitle && (prevTitle !== message.data.title || prevEp !== message.data.episode)
+                    );
+                    const wasPlaying = Boolean(prev.wasPlaying || isPlaybackActive(prev.playback));
+                    const isTransition = wasReloading || episodeChanged;
 
                     store.tabStates[tabId] = {
                         metadata: message.data,
-                        playback: episodeChanged ? null : (prev.playback || null),
-                        updatedAt: Date.now()
+                        playback: isTransition ? null : (prev.playback || null),
+                        updatedAt: now,
+                        pendingClearAt: null,
+                        transitionUntil: isTransition
+                            ? (now + TRANSITION_PAUSE_GRACE_MS)
+                            : (prev.transitionUntil && now < prev.transitionUntil ? prev.transitionUntil : null),
+                        metadataOnlyUntil: isTransition ? (now + METADATA_WAIT_MS) : null,
+                        pauseHoldUntil: null,
+                        wasPlaying
                     };
                     await this.saveState(store);
                     await this.syncBestTab(store, tabId);
@@ -264,11 +413,42 @@ class BackgroundService {
                 return this.enqueue(async () => {
                     const store = await this.loadState();
                     const prev = store.tabStates[tabId] || {};
+                    const wasPlaying = Boolean(prev.wasPlaying || isPlaybackActive(prev.playback));
+                    const playback = Object.assign({}, message.data, {
+                        ended: Boolean(message.data.ended)
+                    });
+                    const incomingPlaying = isPlaybackActive(playback);
+                    const inTransition = Boolean(prev.transitionUntil && now < prev.transitionUntil);
+                    const transitionUntil = incomingPlaying ? null : (inTransition ? prev.transitionUntil : null);
+
+                    let pauseHoldUntil = null;
+                    if (!incomingPlaying) {
+                        if (playback.ended && wasPlaying) {
+                            pauseHoldUntil = (prev.pauseHoldUntil && now < prev.pauseHoldUntil)
+                                ? prev.pauseHoldUntil
+                                : (now + TRANSITION_PAUSE_GRACE_MS);
+                        } else if (inTransition) {
+                            pauseHoldUntil = prev.transitionUntil;
+                        } else if (wasPlaying) {
+                            pauseHoldUntil = (prev.pauseHoldUntil && now < prev.pauseHoldUntil)
+                                ? prev.pauseHoldUntil
+                                : (now + PAUSE_DEBOUNCE_MS);
+                        }
+                    }
+
                     store.tabStates[tabId] = {
                         metadata: prev.metadata || null,
-                        playback: message.data,
-                        updatedAt: Date.now()
+                        playback,
+                        updatedAt: now,
+                        pendingClearAt: prev.pendingClearAt || null,
+                        metadataOnlyUntil: null,
+                        transitionUntil,
+                        pauseHoldUntil,
+                        wasPlaying: incomingPlaying ? true : (pauseHoldUntil ? wasPlaying : false)
                     };
+                    if (incomingPlaying && !prev.pendingClearAt) {
+                        this.clearTabTimer(tabId);
+                    }
                     await this.saveState(store);
                     await this.syncBestTab(store, tabId);
                     return { success: true };
@@ -277,19 +457,35 @@ class BackgroundService {
             case 'ANIME_CLEAR':
                 return this.enqueue(async () => {
                     const store = await this.loadState();
-                    if (store.tabStates[tabId]) {
-                        delete store.tabStates[tabId];
-                        await this.saveState(store);
+                    if (message.reason === 'unload' || message.reason === 'navigation') {
+                        if (store.tabStates[tabId]) {
+                            if (!store.tabStates[tabId].pendingClearAt) {
+                                store.tabStates[tabId].pendingClearAt = now + CLEAR_GRACE_MS;
+                            }
+                            store.tabStates[tabId].pauseHoldUntil = null;
+                            store.tabStates[tabId].metadataOnlyUntil = null;
+                            await this.saveState(store);
+                            await this.syncBestTab(store);
+                        }
+                    } else {
+                        this.clearTabTimer(tabId);
+                        if (store.tabStates[tabId]) {
+                            delete store.tabStates[tabId];
+                            await this.saveState(store);
+                        }
+                        await this.syncBestTab(store);
                     }
-                    await this.syncBestTab(store);
                     return { success: true };
                 });
 
             case 'CLEAR_PRESENCE':
                 return this.enqueue(async () => {
+                    this.clearAllTabTimers();
                     const store = await this.loadState();
                     store.tabStates = {};
                     store.currentActivity = null;
+                    store.sessionStartTime = null;
+                    store.sessionEndedAt = null;
                     await this.saveState(store);
                     await this.clearServerActivity();
                     return { success: true };
@@ -329,12 +525,18 @@ class BackgroundService {
 
     async selectBestTabId(store) {
         await this.pruneClosedTabs(store);
+        if (this.sweepExpiredDeadlines(store)) {
+            await this.saveState(store);
+        }
         const entries = Object.entries(store.tabStates).filter(([, s]) => s && s.metadata && s.metadata.title);
         if (entries.length === 0) return null;
 
+        const nonPending = entries.filter(([, s]) => !s.pendingClearAt);
+        const candidates = nonPending.length > 0 ? nonPending : entries;
+
         // 1. Prefer an actively playing tab
-        const playing = entries
-            .filter(([, s]) => s.playback && s.playback.isPlaying && !s.playback.isPaused)
+        const playing = candidates
+            .filter(([, s]) => isPlaybackActive(s.playback))
             .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
         if (playing.length > 0) return playing[0][0];
 
@@ -343,22 +545,24 @@ class BackgroundService {
             const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
             if (activeTab) {
                 const activeId = String(activeTab.id);
-                if (store.tabStates[activeId] && store.tabStates[activeId].metadata && store.tabStates[activeId].metadata.title) {
+                if (candidates.some(([id]) => id === activeId)) {
                     return activeId;
                 }
             }
         } catch (e) {}
 
         // 3. Fallback to most recently updated tab
-        entries.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
-        return entries[0][0];
+        candidates.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+        return candidates[0][0];
     }
 
     async syncBestTab(store, sourceTabId = null) {
+        const now = Date.now();
         const bestId = await this.selectBestTabId(store);
         if (!bestId) {
             if (store.currentActivity) {
                 store.currentActivity = null;
+                store.sessionEndedAt = now;
                 await this.saveState(store);
                 await this.clearServerActivity();
             }
@@ -371,6 +575,24 @@ class BackgroundService {
         }
 
         const state = store.tabStates[bestId];
+        if (state.pendingClearAt && now < state.pendingClearAt) {
+            this.scheduleTabDeadline(bestId, state.pendingClearAt);
+            return;
+        }
+
+        if (!state.playback && state.metadataOnlyUntil && now < state.metadataOnlyUntil && store.currentActivity) {
+            this.scheduleTabDeadline(bestId, state.metadataOnlyUntil);
+            return;
+        }
+
+        const isEffectivelyPaused = Boolean(
+            state.playback && (state.playback.isPaused || !state.playback.isPlaying || state.playback.ended)
+        );
+        if (isEffectivelyPaused && state.pauseHoldUntil && now < state.pauseHoldUntil && store.currentActivity) {
+            this.scheduleTabDeadline(bestId, state.pauseHoldUntil);
+            return;
+        }
+
         const metadata = state.metadata;
         const playback = state.playback || {
             progress: 0,
@@ -379,9 +601,15 @@ class BackgroundService {
             isPaused: false
         };
 
+        if (!store.sessionStartTime || (store.sessionEndedAt && (now - store.sessionEndedAt) > SESSION_RESUME_WINDOW_MS)) {
+            store.sessionStartTime = Math.floor(now / 1000);
+        }
+        store.sessionEndedAt = null;
+
         const settings = await this.getSettings();
         const activityData = Object.assign({}, metadata, playback, settings, {
-            timestamp: Date.now()
+            sessionStartTime: store.sessionStartTime,
+            timestamp: now
         });
 
         store.currentActivity = activityData;
@@ -640,6 +868,10 @@ class BackgroundService {
         await this.loadNativeHint();
         const store = await this.loadState();
         await this.pruneClosedTabs(store);
+        if (this.sweepExpiredDeadlines(store)) {
+            await this.saveState(store);
+            await this.syncBestTab(store);
+        }
         const hasTabs = Object.keys(store.tabStates).length > 0;
 
         if (this.nativePort && !hasTabs) {

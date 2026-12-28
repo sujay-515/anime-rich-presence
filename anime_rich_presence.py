@@ -361,7 +361,8 @@ class EnhancedAnimeRichPresence:
             current.get('showEpisode') != last.get('showEpisode') or
             current.get('showProgress') != last.get('showProgress') or
             current.get('showSiteBadge') != last.get('showSiteBadge') or
-            current.get('url') != last.get('url')
+            current.get('url') != last.get('url') or
+            current.get('sessionStartTime') != last.get('sessionStartTime')
         )
 
     def _should_push_to_discord(self, data):
@@ -700,6 +701,12 @@ class EnhancedAnimeRichPresence:
                 small_text = "Playing"
                 playing_status = "▶️ Playing"
 
+            incoming_session_start = activity_data.get('sessionStartTime')
+            if isinstance(incoming_session_start, (int, float)) and incoming_session_start > 0:
+                self.session_start_time = min(int(incoming_session_start), int(time.time()))
+            elif self.session_start_time is None:
+                self.session_start_time = int(time.time())
+
             details_text = display_title if self.activity_type == ActivityType.WATCHING else f"{'⏸️' if (is_paused or not is_playing) else '▶️'} {display_title}"
 
             discord_activity = {
@@ -720,9 +727,6 @@ class EnhancedAnimeRichPresence:
                 'small_image': small_image,
                 'small_text': small_text,
             }
-
-            if self.session_start_time is None:
-                self.session_start_time = int(time.time())
 
             if self.use_progress_bar and not privacy_mode and show_progress and is_playing and not is_paused and progress is not None and duration > 0:
                 calculated_start = int(time.time() - progress)

@@ -417,7 +417,7 @@
 
             if (!metadata) {
                 if (lastMetadata) {
-                    safeSendMessage({ type: 'ANIME_CLEAR' });
+                    safeSendMessage({ type: 'ANIME_CLEAR', reason: 'navigation' });
                     lastMetadata = null;
                     lastPlayback = null;
                 }
@@ -440,12 +440,14 @@
                     duration: Math.floor(video.duration || 0),
                     isPlaying: !video.paused && !video.ended,
                     isPaused: video.paused,
+                    ended: Boolean(video.ended),
                     timestamp: Date.now()
                 };
 
                 const playbackChanged = !lastPlayback ||
                     lastPlayback.isPlaying !== playback.isPlaying ||
                     lastPlayback.isPaused !== playback.isPaused ||
+                    lastPlayback.ended !== playback.ended ||
                     lastPlayback.duration !== playback.duration ||
                     Math.abs(lastPlayback.progress - playback.progress) >= 2;
 
@@ -473,7 +475,7 @@
 
         window.addEventListener('beforeunload', () => {
             if (lastMetadata) {
-                safeSendMessage({ type: 'ANIME_CLEAR' });
+                safeSendMessage({ type: 'ANIME_CLEAR', reason: 'unload' });
             }
         });
 
@@ -501,6 +503,7 @@
                 duration: Math.floor(video.duration || 0),
                 isPlaying: !video.paused && !video.ended,
                 isPaused: video.paused,
+                ended: Boolean(video.ended),
                 timestamp: Date.now()
             };
 
@@ -508,6 +511,7 @@
                 !lastPlayback ||
                 lastPlayback.isPlaying !== playback.isPlaying ||
                 lastPlayback.isPaused !== playback.isPaused ||
+                lastPlayback.ended !== playback.ended ||
                 lastPlayback.duration !== playback.duration ||
                 Math.abs(lastPlayback.progress - playback.progress) >= 2;
 
