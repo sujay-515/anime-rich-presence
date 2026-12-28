@@ -7,6 +7,8 @@ smart rate-limiting, and seamless auto-reconnection.
 
 import argparse
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -82,6 +84,17 @@ class EnhancedAnimeRichPresence:
     DISCORD_UPDATE_MIN_INTERVAL = 15.0
     THUMBNAIL_ERROR_TTL = 60.0
     MAX_NATIVE_MESSAGE_BYTES = 1_048_576
+    DEFAULT_PORT = 38921
+    ALLOWED_ORIGINS = (
+        "https://reanime.cz",
+        "https://kotoplay.to",
+        "https://miruro.tv",
+        "https://miruro.to",
+        "https://miruro.cx",
+        "https://www.miruro.cx",
+        "https://gotaku.to",
+        "https://animepahe.pw",
+    )
     DISCORD_FIELD_URL_MAX_LEN = 256
     DISCORD_BUTTON_URL_MAX_LEN = 512
     DISCORD_BUTTON_LABEL_MAX_LEN = 32
@@ -91,7 +104,7 @@ class EnhancedAnimeRichPresence:
     def __init__(self, verbose=False, native_mode=False, native_out=None, on_status_change=None):
         self.client_id = os.environ.get("DISCORD_CLIENT_ID", "1421704557830078464")
         self.host = os.environ.get("HOST", "localhost")
-        self.port = int(os.environ.get("PORT", "3000"))
+        self.port = int(os.environ.get("PORT", str(self.DEFAULT_PORT)))
         self.verbose = verbose
         self.native_mode = native_mode
         self._native_out = native_out
@@ -155,26 +168,70 @@ class EnhancedAnimeRichPresence:
         self.rpc_thread = threading.Thread(target=self._rpc_worker, name="DiscordRPCWorker", daemon=True)
         self.rpc_thread.start()
 
+    def _get_pinned_extension_id(self):
+        """Derive the pinned Chromium extension ID from env or browser-extension/manifest.json."""
+        override = os.environ.get("CHROME_EXTENSION_ID", "").strip().lower()
+        if re.fullmatch(r"[a-p]{32}", override):
+            return override
+
+        manifest_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "browser-extension",
+            "manifest.json",
+        )
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                key = json.load(f).get("key")
+            if not key:
+                return None
+            digest = hashlib.sha256(base64.b64decode(key)).hexdigest()[:32]
+            return "".join(chr(ord("a") + int(c, 16)) for c in digest)
+        except Exception as e:
+            logger.warning(f"Could not derive pinned extension ID from manifest.json: {e}")
+            return None
+
     def setup_http_server(self):
         """Lazily initialize Flask HTTP bridge for --http fallback mode."""
         from flask import Flask, Response, request, jsonify
         from flask_cors import CORS
 
+        self._allowed_origins = set(self.ALLOWED_ORIGINS)
+        ext_id = self._get_pinned_extension_id()
+        if ext_id:
+            self._allowed_origins.add(f"chrome-extension://{ext_id}")
+
         self.flask_app = Flask(__name__)
-        CORS(self.flask_app, origins=[
-            "https://reanime.cz",
-            "https://kotoplay.to",
-            "https://miruro.tv",
-            "https://miruro.to",
-            "https://miruro.cx",
-            "https://www.miruro.cx",
-            "https://gotaku.to",
-            "https://animepahe.pw",
-            "chrome-extension://*",
-            "moz-extension://*"
-        ])
+        CORS(self.flask_app, origins=sorted(self._allowed_origins))
+
+        @self.flask_app.before_request
+        def validate_host_header():
+            if not self._is_allowed_host(request.headers.get('Host')):
+                logger.warning(f"Rejected request with disallowed Host header: {request.headers.get('Host')}")
+                return jsonify({'success': False, 'error': 'Forbidden host'}), 403
 
         self._register_routes(Response, request, jsonify)
+
+    def _is_allowed_host(self, host_header):
+        """Allow only localhost/loopback Host headers to prevent DNS rebinding."""
+        if not isinstance(host_header, str) or not host_header.strip():
+            return False
+        try:
+            hostname = urlparse(f"http://{host_header.strip()}").hostname
+        except ValueError:
+            return False
+        if not hostname:
+            return False
+        allowed_hosts = {"localhost", "127.0.0.1", "::1"}
+        if self.host:
+            allowed_hosts.add(self.host.strip().lower())
+        return hostname.lower() in allowed_hosts
+
+    def _is_allowed_origin(self, origin):
+        """Allow requests with no Origin header (local CLI/curl) or from trusted origins."""
+        if not origin:
+            return True
+        normalized = origin.strip().rstrip("/")
+        return normalized in self._allowed_origins
 
     def _get_status_payload(self):
         with self._state_lock:
@@ -333,8 +390,11 @@ class EnhancedAnimeRichPresence:
 
         @self.flask_app.route('/update', methods=['POST'])
         def update_activity():
+            if not self._is_allowed_origin(request.headers.get('Origin')):
+                logger.warning(f"Rejected /update from disallowed origin: {request.headers.get('Origin')}")
+                return jsonify({'success': False, 'error': 'Forbidden origin'}), 403
             try:
-                ok, result = self._process_update(request.get_json())
+                ok, result = self._process_update(request.get_json(silent=True))
                 return jsonify(result), (200 if ok else 400)
             except Exception as e:
                 logger.error(f"Failed to handle update request: {e}")
@@ -342,6 +402,9 @@ class EnhancedAnimeRichPresence:
 
         @self.flask_app.route('/clear', methods=['POST'])
         def clear_activity():
+            if not self._is_allowed_origin(request.headers.get('Origin')):
+                logger.warning(f"Rejected /clear from disallowed origin: {request.headers.get('Origin')}")
+                return jsonify({'success': False, 'error': 'Forbidden origin'}), 403
             try:
                 self._process_clear()
                 return jsonify({'success': True, 'message': 'Activity cleared'})
@@ -884,6 +947,11 @@ class EnhancedAnimeRichPresence:
             logging.getLogger('werkzeug').setLevel(logging.WARNING)
 
         logger.info(f"🚀 Starting Enhanced Anime Rich Presence server on http://{self.host}:{self.port}")
+        if self.port != self.DEFAULT_PORT:
+            logger.warning(
+                f"PORT={self.port} differs from default {self.DEFAULT_PORT}. "
+                f"The browser extension connects to localhost:{self.DEFAULT_PORT} unless DEFAULT_HTTP_PORT in browser-extension/background.js is also updated."
+            )
         logger.info(f"🔌 Caching: Enabled. Verbose logs: {'Enabled' if self.verbose else 'Disabled (State changes only)'}")
 
         server = make_server(self.host, self.port, self.flask_app, threaded=True)

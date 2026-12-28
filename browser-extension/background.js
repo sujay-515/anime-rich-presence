@@ -5,6 +5,7 @@ const NATIVE_HOST_NAME = 'com.anime_rich_presence.host';
 const NATIVE_IDLE_DISCONNECT_MS = 5000;
 const NATIVE_CLEAR_TIMEOUT_MS = 2000;
 const NATIVE_RETRY_COOLDOWN_MS = 10000;
+const DEFAULT_HTTP_PORT = 38921;
 const CLEAR_GRACE_MS = 10000;
 const TRANSITION_PAUSE_GRACE_MS = 8000;
 const METADATA_WAIT_MS = 3000;
@@ -27,7 +28,7 @@ function isSupportedAnimeUrl(url) {
 
 class BackgroundService {
     constructor() {
-        this.serverUrl = 'http://localhost:3000';
+        this.serverUrl = `http://localhost:${DEFAULT_HTTP_PORT}`;
         this.memoryState = {
             tabStates: {},
             currentActivity: null,
