@@ -17,9 +17,11 @@ Show what anime you're watching in real-time on Discord with native **Watching**
 
 ## 📸 Preview
 
-| Browser Extension | Discord Activity *(Playing & Paused)* |
+| Browser Extension | Discord Activity *(Playing & Paused — as seen by others)* |
 | :---: | :---: |
 | <img src="screenshots/popup.png" width="260" alt="Extension Popup" /> | <img src="screenshots/discord_playing.png" width="440" alt="Discord Playing Activity" /><br><br><img src="screenshots/discord_paused.png" width="440" alt="Discord Paused Activity" /> |
+
+<sub>*Note: Discord only displays the **Watch** and **AniList** buttons to other users viewing your profile (your own profile view hides them).*</sub>
 
 ---
 
