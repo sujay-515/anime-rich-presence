@@ -32,7 +32,7 @@ Show what anime you're watching in real-time on Discord with native **Watching**
 - **🎬 Smooth Episode Transitions**: Holds presence steady across episode switches and page refreshes without flashing `Paused` or offline, and preserves your watch-session timer across refreshes.
 - **💡 Dynamic Toolbar Icon & Frosted Popup**: Toolbar icon shifts between active, amber, and dimmed *(live while an anime tab is open in Native Messaging mode, or continuously in Tray/HTTP mode)*. Popup samples an accent tint from the anime with toggles for **Privacy Mode**, episode number, progress, and site badge.
 - **🖼️ Cached AniList Cover Art**: Uses site artwork when available or fetches covers and links from AniList GraphQL with local caching.
-- **⚡ Lightweight & Resilient**: Only injects into supported anime tabs (including cross-origin iframes), survives MV3 service worker sleeps, and runs Discord RPC on a dedicated thread with a 3s heartbeat.
+- **⚡ Lightweight & Resilient**: Only injects into supported anime tabs (including cross-origin iframes), stays connected across browser idle, and runs Discord RPC on a dedicated thread with a 3s heartbeat.
 
 ---
 
@@ -93,14 +93,15 @@ Make sure Discord desktop is open, then open an episode on **Re:Anime**, **KotoP
 
 | Mode | Best For | Background Process | Command |
 | :--- | :--- | :--- | :--- |
-| **1. Native Messaging** | Brave / Chrome / Arc / Edge — zero terminal | Only while an anime tab or popup is open | `./install_native_host.sh` |
+| **1. Native Messaging** *(macOS/Linux)* | Brave / Chrome / Arc / Edge — zero terminal | Only while an anime tab or popup is open | `./install_native_host.sh` |
 | **2. Menu Bar / Tray App** | Clickable icon to start, stop, clear & view logs | While tray app is running | `./run_tray.sh` / `run_tray.bat` |
 | **3. Autostart Service** | Set-and-forget background HTTP bridge | At login (or only while Discord is open) | `./install_autostart.sh` / `install_autostart.bat` |
 | **4. Manual HTTP Fallback** | Terminal debugging & `curl` testing | Only while terminal is open | `./run.sh` / `run.bat` |
 
 > **Note:** Pick **one** automatic mode at a time. Don't run Native Messaging and HTTP autostart simultaneously, or two bridges can compete for Discord Rich Presence.
 
-#### Option 1: Native Messaging *(Recommended)*
+#### Option 1: Native Messaging *(Recommended — macOS/Linux)*
+Currently macOS/Linux only (Windows users can pick Option 2, 3, or 4 below).
 ```bash
 # Auto-detect installed Chromium browsers (or pass --browser brave / chrome / all)
 ./install_native_host.sh
@@ -163,6 +164,15 @@ The app works out of the box using the built-in default client ID and `ActivityT
 | `DISCORD_STATUS_DISPLAY` | `details` | `details` (anime title), `state`, or `name` |
 | `DISCORD_PROGRESS_BAR` | `true` | Native progress bar while playing (`false` uses green `📺` timer) |
 | `DISCORD_SESSION_TIMER` | `true` | Shows `⏱ Xm` watch duration alongside the progress bar |
+
+---
+
+## 🩺 Troubleshooting
+
+- **Status isn't showing up in Discord:** Make sure the **Discord desktop app** is running (Discord in a browser tab doesn't support local Rich Presence).
+- **Still blank even with Discord open:** Check **Settings → Activity Privacy → Share your detected activity with others** is turned on in Discord.
+- **Linux (Flatpak / Snap Discord):** Sandboxed Discord installs can block the local IPC socket. Use a native package (`.deb` / `.rpm` / Arch) or expose the IPC socket to the sandbox.
+- **Can't see the Watch / AniList buttons:** Discord only displays Rich Presence buttons to *other* users viewing your profile—your own profile view hides them.
 
 ---
 
